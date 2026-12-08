@@ -23,7 +23,7 @@ pub fn app() -> Router {
         .nest("/api", tenant_router())
 }
 
-/// 認可の内側。tenant の layer は nest の中の全 route (と、その下で当たらない path) に掛かる
+/// 認可の内側。tenant の layer は nest の中の route に掛かる (当たらない path は layer を通らずに 404。データは返さない)
 fn tenant_router() -> Router {
     Router::new()
         .route("/tenko-book/me", get(me))
@@ -119,10 +119,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unknown_path_under_api_is_behind_tenant_header() {
-        let (status, _) = call("/api/tenko-book/nope", &[]).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
-        let (status, _) = call("/api/tenko-book/nope", &user_headers()).await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
+    async fn unknown_path_under_api_is_404_with_or_without_tenant_header() {
+        // route_layer はどの route にも当たらない path には掛からない。tenant ヘッダーの有無に関わらず 404 で、本文 (データ) は返さない
+        for headers in [vec![], user_headers()] {
+            let (status, body) = call("/api/tenko-book/nope", &headers).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert_eq!(body, Value::Null);
+        }
     }
 }
