@@ -1,0 +1,16 @@
+# 行カバレッジ 100% の登録簿 (下敷き ohishi-exp/rust-leave-worker の同名のファイルの形。Refs ohishi-exp/nuxt-tenko-book#1)。
+#
+#   cargo llvm-cov --locked -p tenko-book --text > cov-tenko-book.txt
+#   bash scripts/check_coverage_100.sh --use-cache cov-tenko-book.txt
+#
+# 計測するのは `cargo test -p tenko-book` の全部 (雛形の時点では routes.rs の単体テストだけ。DB は使わない)。
+# lib.rs は mod 宣言と re-export だけで実行行が無いので登録しない。
+# worker 本体 (直下の src/、wasm 専用) は native で計測できないので対象外。
+
+# 認可 (AuthUser が在ること)
+[[files]]
+path = "crates/tenko-book/src/auth.rs"
+
+# 口 (health・me と、認可の 401)
+[[files]]
+path = "crates/tenko-book/src/routes.rs"
