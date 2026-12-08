@@ -1,0 +1,20 @@
+[package]
+name = "tenko-book"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lints.rust]
+unexpected_cfgs = { level = "allow", check-cfg = ['cfg(coverage)'] }
+
+# 口 (routes) と認可 (auth) を持ち、native でも wasm32-unknown-unknown でもビルドできる
+# (DB の接続は持たない。張るのは直下の worker)。
+[dependencies]
+# 出どころは直下の Cargo.toml の [workspace.dependencies] の 1 か所 (ここに git / path を書かない)
+alc-core-wasm = { workspace = true }
+axum = { version = "0.8", default-features = false, features = ["json"] }
+serde_json = "1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }
+tower = { version = "0.5", features = ["util"] }
