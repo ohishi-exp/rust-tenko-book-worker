@@ -3,7 +3,7 @@
 //!
 //! Worker での実装 (binding の `fetch` とタイムアウト) は直下の `src/bindings.rs`。テストは偽物を差す。
 //! 呼ぶ口は 3 本 (応答の形は rust-ichibanboshi の `workers/ichiban/logic` に合わせる。どれも `{"source_table", "data": [...]}`):
-//! - [`vehicle_daily_path`] — 運転日報明細 (`driver_code`・`customer_name`・`origin`・`dest`)。絞り込み無しは 1 日分だけ許される
+//! - [`vehicle_daily_path`] — 運転日報明細 (`driver_code`・`vehicle_number` (車輌C)・`customer_name`・`origin`・`dest`)。絞り込み無しは 1 日分だけ許される
 //! - [`EMPLOYEES_PATH`] — 社員C → 部門C (`employee_code`・`dept_code`)
 //! - [`DEPARTMENTS_PATH`] — 部門C → 部門名 (`department_code`・`department_name`)
 //!
@@ -65,6 +65,8 @@ fn code<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
 struct TripRow {
     #[serde(default, deserialize_with = "code")]
     driver_code: String,
+    #[serde(default, deserialize_with = "code")]
+    vehicle_number: String,
     #[serde(default)]
     customer_name: String,
     #[serde(default)]
@@ -128,6 +130,7 @@ pub async fn load(api: Option<&dyn IchibanApi>, date: NaiveDate) -> Option<Ichib
             .filter(|t| !t.driver_code.is_empty())
             .map(|t| IchibanTrip {
                 driver_code: t.driver_code,
+                vehicle_code: t.vehicle_number,
                 customer_name: t.customer_name,
                 origin: t.origin,
                 dest: t.dest,
@@ -185,7 +188,7 @@ pub(crate) mod tests {
             (
                 "/api/sales/vehicle-daily?from=2026-12-07&to=2026-12-08&limit=5000",
                 ok(json!({ "source_table": "運転日報明細", "data": [
-                    { "driver_code": "101", "customer_name": "得意先甲", "origin": "釧路", "dest": "帯広", "amount": 1 },
+                    { "driver_code": "101", "vehicle_number": "0040", "customer_name": "得意先甲", "origin": "釧路", "dest": "帯広", "amount": 1 },
                     { "driver_code": 102, "customer_name": "得意先乙" },
                     { "driver_code": "", "customer_name": "運転手なし" },
                 ]})),
@@ -216,12 +219,14 @@ pub(crate) mod tests {
             vec![
                 IchibanTrip {
                     driver_code: "101".into(),
+                    vehicle_code: "0040".into(),
                     customer_name: "得意先甲".into(),
                     origin: "釧路".into(),
                     dest: "帯広".into(),
                 },
                 IchibanTrip {
                     driver_code: "102".into(),
+                    vehicle_code: String::new(),
                     customer_name: "得意先乙".into(),
                     origin: String::new(),
                     dest: String::new(),

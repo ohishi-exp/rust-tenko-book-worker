@@ -8,7 +8,7 @@
 //! [`PgStore`] は薄い写し替えだけ (組み立ては `book::build`)。実 DB のテストは持たない (CI の coverage の対象外。
 //! 口のテストは [`Store`] の偽物を差す)。
 
-use alc_worker_db::{PgClient, TxOutput};
+use alc_worker_db::{PgClient, TenantTx, TxOutput};
 use chrono::NaiveDate;
 use futures_util::future::BoxFuture;
 use futures_util::lock::Mutex;
@@ -18,6 +18,7 @@ use uuid::Uuid;
 use crate::book::{
     jst_day_range, office_order, DbBook, DtakoOp, Employee, Office, Source, TenkoRec,
 };
+use crate::vehicle_book::{DbVehicleBook, DtakoVehicle};
 
 /// DB の失敗。中身は持たない (応答・ログに生のエラー文を出さない)
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -37,6 +38,12 @@ pub struct SourcesData {
 pub trait Store: Send + Sync {
     /// その日 (JST) の点呼簿の材料
     fn book(&self, tenant_id: Uuid, date: NaiveDate) -> BoxFuture<'_, Result<DbBook, StoreError>>;
+    /// その日 (JST) の車両の点呼簿の材料 (点呼簿の材料 + date までの 90 日以内に運行がある車両)
+    fn vehicle_book(
+        &self,
+        tenant_id: Uuid,
+        date: NaiveDate,
+    ) -> BoxFuture<'_, Result<DbVehicleBook, StoreError>>;
     fn sources(&self, tenant_id: Uuid) -> BoxFuture<'_, Result<SourcesData, StoreError>>;
     /// 対応表の upsert。`office_id` がテナントの営業所でなければ `Ok(false)` (何も書かない)
     fn put_source(&self, tenant_id: Uuid, s: Source) -> BoxFuture<'_, Result<bool, StoreError>>;
@@ -66,13 +73,27 @@ pub mod sql {
          ORDER BY r.recorded_at, r.id";
 
     /// その日のデジタコの運行 ($1 tenant_id / $2 日付)。営業所は dtako_offices.office_cd に引き直す
-    pub const OPERATIONS: &str = "SELECT o.driver_id, d.office_cd, d.office_name, \
+    pub const OPERATIONS: &str = "SELECT o.driver_id, o.vehicle_id, d.office_cd, d.office_name, \
          o.departure_at, o.return_at, o.garage_out_at, o.garage_in_at \
          FROM alc_api.dtako_operations o \
          LEFT JOIN alc_api.dtako_offices d ON d.id = o.office_id AND d.tenant_id = o.tenant_id \
          WHERE o.tenant_id = $1 AND COALESCE(o.operation_date, o.reading_date) = $2 \
          AND o.driver_id IS NOT NULL \
          ORDER BY o.driver_id, o.unko_no, o.crew_role";
+
+    /// 車両の点呼簿に載せる車両 ($1 tenant_id / $2 日付): $2 までの 90 日 ($2 を含む) に運行がある車両と、
+    /// その車両の直近の運行 (運行日 → 出発 → 運行NO の新しい順の先頭) の営業所の office_cd。
+    /// dtako_vehicles・dtako_offices・dtako_operations は FORCE RLS が無いので、3 つとも tenant_id で絞る
+    pub const VEHICLES: &str =
+        "SELECT DISTINCT ON (v.id) v.id, v.vehicle_cd, v.vehicle_name, d.office_cd \
+         FROM alc_api.dtako_vehicles v \
+         JOIN alc_api.dtako_operations o ON o.vehicle_id = v.id AND o.tenant_id = v.tenant_id \
+         LEFT JOIN alc_api.dtako_offices d ON d.id = o.office_id AND d.tenant_id = o.tenant_id \
+         WHERE v.tenant_id = $1 AND o.tenant_id = $1 \
+         AND COALESCE(o.operation_date, o.reading_date) <= $2 \
+         AND COALESCE(o.operation_date, o.reading_date) > $2 - 90 \
+         ORDER BY v.id, COALESCE(o.operation_date, o.reading_date) DESC, \
+         o.departure_at DESC NULLS LAST, o.unko_no DESC, o.crew_role";
 
     /// テナントの社員 (削除されたものも。driver_cd の突き合わせでは削除されていない方を先に使う)
     pub const EMPLOYEES: &str = "SELECT id, name, driver_cd, deleted_at IS NULL \
@@ -107,6 +128,7 @@ pub mod sql {
 }
 
 impl TxOutput for DbBook {}
+impl TxOutput for DbVehicleBook {}
 impl TxOutput for SourcesData {}
 
 /// [`Store`] の postgres での実装。接続は 1 本 (リクエストごとに worker が張る)
@@ -141,74 +163,117 @@ fn sources(rows: &[tokio_postgres::Row]) -> Vec<Source> {
         .collect()
 }
 
+/// 点呼簿の材料を読む (transaction の中)
+async fn read_book(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    date: NaiveDate,
+) -> Result<DbBook, tokio_postgres::Error> {
+    let (from, to) = jst_day_range(date);
+    let records = tx
+        .query_typed(
+            sql::RECORDS,
+            &[
+                (&tenant_id, Type::UUID),
+                (&from, Type::TIMESTAMPTZ),
+                (&to, Type::TIMESTAMPTZ),
+            ],
+        )
+        .await?;
+    let operations = tx
+        .query_typed(
+            sql::OPERATIONS,
+            &[(&tenant_id, Type::UUID), (&date, Type::DATE)],
+        )
+        .await?;
+    let employees = tx
+        .query_typed(sql::EMPLOYEES, &[(&tenant_id, Type::UUID)])
+        .await?;
+    let office_rows = tx
+        .query_typed(sql::OFFICES, &[(&tenant_id, Type::UUID)])
+        .await?;
+    let source_rows = tx
+        .query_typed(sql::SOURCES, &[(&tenant_id, Type::UUID)])
+        .await?;
+    Ok(DbBook {
+        records: records
+            .iter()
+            .map(|r| TenkoRec {
+                employee_id: r.get(0),
+                tenko_type: r.get(1),
+                recorded_at: r.get(2),
+                tenko_method: r.get(3),
+                alcohol_result: r.get(4),
+                alcohol_value: r.get(5),
+                manager_name: r.get(6),
+            })
+            .collect(),
+        operations: operations
+            .iter()
+            .map(|r| DtakoOp {
+                driver_id: r.get(0),
+                vehicle_id: r.get(1),
+                office_cd: r.get(2),
+                office_name: r.get(3),
+                departure_at: r.get(4),
+                return_at: r.get(5),
+                garage_out_at: r.get(6),
+                garage_in_at: r.get(7),
+            })
+            .collect(),
+        employees: employees
+            .iter()
+            .map(|r| Employee {
+                id: r.get(0),
+                name: r.get(1),
+                driver_cd: r.get(2),
+                active: r.get(3),
+            })
+            .collect(),
+        offices: offices(&office_rows),
+        sources: sources(&source_rows),
+    })
+}
+
 impl Store for PgStore {
     fn book(&self, tenant_id: Uuid, date: NaiveDate) -> BoxFuture<'_, Result<DbBook, StoreError>> {
         Box::pin(async move {
-            let (from, to) = jst_day_range(date);
+            let mut pg = self.0.lock().await;
+            pg.tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move { read_book(tx, tenant_id, date).await })
+            })
+            .await
+            .map_err(|_| StoreError)
+        })
+    }
+
+    fn vehicle_book(
+        &self,
+        tenant_id: Uuid,
+        date: NaiveDate,
+    ) -> BoxFuture<'_, Result<DbVehicleBook, StoreError>> {
+        Box::pin(async move {
             let mut pg = self.0.lock().await;
             pg.tenant_tx(tenant_id, move |tx| {
                 Box::pin(async move {
-                    let records = tx
+                    let book = read_book(tx, tenant_id, date).await?;
+                    let vehicles = tx
                         .query_typed(
-                            sql::RECORDS,
-                            &[
-                                (&tenant_id, Type::UUID),
-                                (&from, Type::TIMESTAMPTZ),
-                                (&to, Type::TIMESTAMPTZ),
-                            ],
-                        )
-                        .await?;
-                    let operations = tx
-                        .query_typed(
-                            sql::OPERATIONS,
+                            sql::VEHICLES,
                             &[(&tenant_id, Type::UUID), (&date, Type::DATE)],
                         )
                         .await?;
-                    let employees = tx
-                        .query_typed(sql::EMPLOYEES, &[(&tenant_id, Type::UUID)])
-                        .await?;
-                    let office_rows = tx
-                        .query_typed(sql::OFFICES, &[(&tenant_id, Type::UUID)])
-                        .await?;
-                    let source_rows = tx
-                        .query_typed(sql::SOURCES, &[(&tenant_id, Type::UUID)])
-                        .await?;
-                    Ok(DbBook {
-                        records: records
+                    Ok(DbVehicleBook {
+                        book,
+                        vehicles: vehicles
                             .iter()
-                            .map(|r| TenkoRec {
-                                employee_id: r.get(0),
-                                tenko_type: r.get(1),
-                                recorded_at: r.get(2),
-                                tenko_method: r.get(3),
-                                alcohol_result: r.get(4),
-                                alcohol_value: r.get(5),
-                                manager_name: r.get(6),
-                            })
-                            .collect(),
-                        operations: operations
-                            .iter()
-                            .map(|r| DtakoOp {
-                                driver_id: r.get(0),
-                                office_cd: r.get(1),
-                                office_name: r.get(2),
-                                departure_at: r.get(3),
-                                return_at: r.get(4),
-                                garage_out_at: r.get(5),
-                                garage_in_at: r.get(6),
-                            })
-                            .collect(),
-                        employees: employees
-                            .iter()
-                            .map(|r| Employee {
+                            .map(|r| DtakoVehicle {
                                 id: r.get(0),
-                                name: r.get(1),
-                                driver_cd: r.get(2),
-                                active: r.get(3),
+                                vehicle_cd: r.get(1),
+                                vehicle_name: r.get(2),
+                                office_cd: r.get(3),
                             })
                             .collect(),
-                        offices: offices(&office_rows),
-                        sources: sources(&source_rows),
                     })
                 })
             })
@@ -300,6 +365,14 @@ pub struct NoStore;
 
 impl Store for NoStore {
     fn book(&self, _: Uuid, _: NaiveDate) -> BoxFuture<'_, Result<DbBook, StoreError>> {
+        Box::pin(async { Err(StoreError) })
+    }
+
+    fn vehicle_book(
+        &self,
+        _: Uuid,
+        _: NaiveDate,
+    ) -> BoxFuture<'_, Result<DbVehicleBook, StoreError>> {
         Box::pin(async { Err(StoreError) })
     }
 
