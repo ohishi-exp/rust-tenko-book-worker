@@ -26,6 +26,7 @@
 //! - `GET /api/tenko-book/entries?date=YYYY-MM-DD&row_key=…&slot=…&entry_key=…` — その欄の手書きの履歴 (新しい順)
 //!
 //! 対応表・手で借りる点呼・場所の登録・手書きの書き込みは role が admin か manager のときだけ (それ以外 403)。
+//! 書き込みの `reason` は任意 (省略・空・空白だけなら「（未記入）」で保存する)。
 //! 読みは認可の内側の誰でも。
 //! 応答とログには固定の語だけを出す (識別子・入力値・生のエラー文を出さない)。
 //!
@@ -276,6 +277,7 @@ struct LinkBody {
     employee_id: Uuid,
     kind: String,
     tenko_record_id: Option<Uuid>,
+    #[serde(default)]
     reason: String,
     previous_label: String,
     changed_by_name: String,
@@ -290,8 +292,7 @@ fn non_empty(s: &str) -> Option<String> {
 fn new_link(b: LinkBody, user: &AuthUser) -> Result<NewTenkoLink, &'static str> {
     let kind = LinkKind::parse(&b.kind).ok_or("invalid_kind")?;
     let unko_no = non_empty(&b.unko_no).ok_or("invalid_unko_no")?;
-    let reason = non_empty(&b.reason).ok_or("invalid_reason")?;
-    let changed_by_name = non_empty(&b.changed_by_name).ok_or("invalid_changed_by_name")?;
+    let (reason, changed_by_name) = who(&b.reason, &b.changed_by_name)?;
     Ok(NewTenkoLink {
         work_date: b.work_date,
         unko_no,
@@ -386,15 +387,20 @@ async fn get_links(
 struct LocationBody {
     tenko_record_id: Uuid,
     office_id: Option<Uuid>,
+    #[serde(default)]
     reason: String,
     previous_label: String,
     changed_by_name: String,
 }
 
-/// 書き込みの body の理由と変えた人 (前後の空白を除いて空でないこと)
+/// 理由が空 (省略・空文字・空白だけ) のときに保存する値 (DB の表は空の理由を受け付けない)
+const BLANK_REASON: &str = "（未記入）";
+
+/// 書き込みの body の理由と変えた人 (前後の空白を除く)。理由は任意で、空なら [`BLANK_REASON`]。
+/// 変えた人は空でないこと
 fn who(reason: &str, changed_by_name: &str) -> Result<(String, String), &'static str> {
     Ok((
-        non_empty(reason).ok_or("invalid_reason")?,
+        non_empty(reason).unwrap_or_else(|| BLANK_REASON.to_owned()),
         non_empty(changed_by_name).ok_or("invalid_changed_by_name")?,
     ))
 }
@@ -448,6 +454,7 @@ async fn post_location(
 #[derive(Deserialize)]
 struct BulkLocationBody {
     date: NaiveDate,
+    #[serde(default)]
     reason: String,
     changed_by_name: String,
 }
@@ -523,6 +530,7 @@ struct EntryBody {
     #[serde(default)]
     entry_key: String,
     content: Option<Value>,
+    #[serde(default)]
     reason: String,
     previous_label: String,
     changed_by_name: String,
@@ -1518,6 +1526,46 @@ mod tests {
 
     const LINKS: &str = "/api/tenko-book/tenko-links";
 
+    /// 理由の 4 通り (空文字・省略・空白だけ → 「（未記入）」、文字あり → trim) の body と、保存される理由
+    fn reason_variants(body: &str) -> Vec<(String, &'static str)> {
+        let with = |reason: Option<&str>| {
+            let mut v: Value = serde_json::from_str(body).unwrap();
+            match reason {
+                Some(r) => v["reason"] = json!(r),
+                None => {
+                    v.as_object_mut().unwrap().remove("reason");
+                }
+            }
+            v.to_string()
+        };
+        vec![
+            (with(Some("")), "（未記入）"),
+            (with(None), "（未記入）"),
+            (with(Some(" \u{3000}\t")), "（未記入）"),
+            (with(Some(" 手入力 ")), "手入力"),
+        ]
+    }
+
+    /// 書き込みが 201/200 で、最後に足した行の理由が `want` であること
+    async fn assert_saved_reason(path: &str, body: &str, status: StatusCode, want: &str) {
+        let h = ok_harness();
+        let (got, resp) = h.call("POST", path, &headers_as("admin"), Some(body)).await;
+        assert_eq!(got, status, "{body}");
+        if status == StatusCode::CREATED {
+            assert_eq!(resp["reason"], json!(want), "{body}");
+        }
+        let calls = h.calls();
+        let last = calls.last().unwrap();
+        assert!(last.contains(&format!("\"reason\":\"{want}\"")), "{last}");
+    }
+
+    #[tokio::test]
+    async fn post_link_reason_is_optional() {
+        for (body, want) in reason_variants(&link_body(json!({}))) {
+            assert_saved_reason(LINKS, &body, StatusCode::CREATED, want).await;
+        }
+    }
+
     #[tokio::test]
     async fn post_link_adds_a_row_for_admin_and_manager() {
         for role in ["admin", "manager"] {
@@ -1593,12 +1641,6 @@ mod tests {
                 link_body(json!({ "unko_no": " " })),
                 StatusCode::BAD_REQUEST,
                 "invalid_unko_no",
-            ),
-            (
-                headers_as("admin"),
-                link_body(json!({ "reason": "" })),
-                StatusCode::BAD_REQUEST,
-                "invalid_reason",
             ),
             (
                 headers_as("admin"),
@@ -1779,6 +1821,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn post_location_reason_is_optional() {
+        for (body, want) in reason_variants(&location_body(json!({}))) {
+            assert_saved_reason(LOCATIONS, &body, StatusCode::CREATED, want).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn bulk_location_reason_is_optional() {
+        let body = r#"{"date":"2026-12-07","reason":"一括","changed_by_name":"甲"}"#;
+        for (body, want) in reason_variants(body) {
+            assert_saved_reason(
+                "/api/tenko-book/tenko-locations/bulk",
+                &body,
+                StatusCode::OK,
+                want,
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
     async fn post_location_rejects() {
         let cases = [
             (
@@ -1798,12 +1861,6 @@ mod tests {
                 location_body(json!({ "office_id": "x" })),
                 StatusCode::BAD_REQUEST,
                 "invalid_body",
-            ),
-            (
-                headers_as("admin"),
-                location_body(json!({ "reason": " " })),
-                StatusCode::BAD_REQUEST,
-                "invalid_reason",
             ),
             (
                 headers_as("admin"),
@@ -1892,12 +1949,6 @@ mod tests {
                 r#"{"date":"x"}"#,
                 StatusCode::BAD_REQUEST,
                 "invalid_body",
-            ),
-            (
-                headers_as("admin"),
-                r#"{"date":"2026-12-07","reason":"","changed_by_name":"甲"}"#,
-                StatusCode::BAD_REQUEST,
-                "invalid_reason",
             ),
             (
                 headers_as("admin"),
@@ -2019,6 +2070,13 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn post_entry_reason_is_optional() {
+        for (body, want) in reason_variants(&entry_body(json!({}))) {
+            assert_saved_reason(ENTRIES, &body, StatusCode::CREATED, want).await;
+        }
+    }
+
+    #[tokio::test]
     async fn post_entry_rejects() {
         let admin = headers_as("admin");
         let cases = [
@@ -2075,12 +2133,6 @@ mod tests {
                 entry_body(json!({ "slot": "status", "content": { "name": "x" } })),
                 StatusCode::BAD_REQUEST,
                 "invalid_content",
-            ),
-            (
-                admin.clone(),
-                entry_body(json!({ "reason": "" })),
-                StatusCode::BAD_REQUEST,
-                "invalid_reason",
             ),
             (
                 admin.clone(),
