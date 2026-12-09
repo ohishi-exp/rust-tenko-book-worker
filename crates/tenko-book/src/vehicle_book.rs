@@ -25,6 +25,9 @@
 //! - 営業所ごとの手書き (同じ表・同じ [`apply_entries`]): 本日の伝達事項 (`notice:<office_id>` の status → `notice`) と、
 //!   手で足した車両の行 (`added-row:<office_id>:<uuid>` の status が定義 = 車番。欄は `added:<office_id>:<uuid>` →
 //!   `added_rows`)。どちらもその日の手書きなので翌日には出ない。定義の最新が NULL なら消した行として出さない
+//! - 電子車検証の登録年月日 ([`crate::carins`]): 車両の名前と登録番号が結び付き、登録日が読める車両は、date が登録日より前なら
+//!   どこにも載せない (営業所の表にも `unplaced_vehicle_count` にも。その日の運行は前の車のものなので、乗務員は所属未確定へ)。
+//!   結び付かない・日が読めない車両は今どおり載せる。車両の行に `registered_on` を付ける
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -38,6 +41,7 @@ use crate::book::{
     mapping, op_end, op_start, sorted_offices, tenko, to_trip, ByEmployee, DbBook, DtakoOp,
     Ichiban, IchibanStatus, Row, Slot, TenkoRec, Trip, Unassigned, SOURCE_DTAKO_OFFICE,
 };
+use crate::carins::{shown_on, Registrations};
 use crate::entry::{
     latest, BookEntry, EntryValue, RowEntries, ADDED_PREFIX, ADDED_ROW_PREFIX, NOTICE_PREFIX,
 };
@@ -84,6 +88,8 @@ pub struct DbVehicleBook {
     pub links: Vec<TenkoLink>,
     /// その日 (work_date) の tenko_book_entries (並びは問わない。キーごとの最新は [`crate::entry::latest`] が選ぶ)
     pub entries: Vec<BookEntry>,
+    /// 電子車検証の (登録番号 `EntryNoCarNo`, 登録年月日 (読めなければ `None`))。1 台に複数の行がありうる
+    pub car_registrations: Vec<(String, Option<NaiveDate>)>,
 }
 
 /// 手で借りる欄 (tenko_book_tenko_links.kind)
@@ -214,6 +220,8 @@ pub struct VehicleRow {
     pub operated: bool,
     /// その日にこの車両に掛かる運行 (1 件 = 1 行。出庫の早い順) と、一番星だけの乗務員 (最後)
     pub crews: Vec<CrewRow>,
+    /// 電子車検証の登録年月日 (結び付かない・読めなければ null。確認用)
+    pub registered_on: Option<NaiveDate>,
     /// 手書きの行の鍵 `vehicle:<vehicle_cd>` (運行の無い車両にも書けるように)
     pub row_key: String,
     /// 車両の行の手書き ([`apply_entries`])
@@ -268,6 +276,20 @@ pub struct VehicleBook {
     /// その日に掛かる運行のうち、空の運行 ([`crate::book::is_tiny`]) として除いた件数
     pub ignored_operation_count: usize,
     pub ichiban: IchibanStatus,
+    /// 車検証との結び付き (ログ用。応答には出さない)
+    #[serde(skip)]
+    pub carins: CarinsStats,
+}
+
+/// 車検証との結び付きの件数 (1 回の vehicle-book の車両について)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CarinsStats {
+    /// 材料の車両の数
+    pub vehicles: usize,
+    /// 車検証と番号が結び付いた数 (日が読めないものも)
+    pub linked: usize,
+    /// 登録日より前の日なので外した数
+    pub hidden: usize,
 }
 
 /// 車両の行 1 つの材料: (乗務員, 運行 (一番星だけの行は無し), 一番星の明細)
@@ -284,10 +306,26 @@ pub fn build(date: NaiveDate, db: &DbVehicleBook, ichiban: Option<&Ichiban>) -> 
     } = ByEmployee::new(&db.book, |o| runs_on(o, date));
     let mapping = mapping(&db.book.sources);
 
-    // 車両を営業所に載せる (直近の運行の営業所 → 対応表)
+    // 車両を営業所に載せる (直近の運行の営業所 → 対応表)。登録日より前の日の車両は載せない
+    let registrations = Registrations::new(&db.car_registrations);
+    let mut registered_on: HashMap<Uuid, NaiveDate> = HashMap::new();
+    let mut carins = CarinsStats {
+        vehicles: db.vehicles.len(),
+        ..CarinsStats::default()
+    };
     let mut by_office: HashMap<Uuid, Vec<&_>> = HashMap::new();
     let mut unplaced_vehicle_count = 0;
     for v in &db.vehicles {
+        if let Some(reg) = registrations.registered_on(&v.vehicle_name) {
+            carins.linked += 1;
+            if !shown_on(date, reg) {
+                carins.hidden += 1;
+                continue;
+            }
+            if let Some(r) = reg {
+                registered_on.insert(v.id, r);
+            }
+        }
         match v
             .office_cd
             .as_deref()
@@ -419,6 +457,7 @@ pub fn build(date: NaiveDate, db: &DbVehicleBook, ichiban: Option<&Ichiban>) -> 
                     vehicle_name: v.vehicle_name.clone(),
                     operated: !crews.is_empty(),
                     crews,
+                    registered_on: registered_on.get(&v.id).copied(),
                     row_key: String::new(),
                     entries: RowEntries::default(),
                 })
@@ -484,6 +523,7 @@ pub fn build(date: NaiveDate, db: &DbVehicleBook, ichiban: Option<&Ichiban>) -> 
         unplaced_vehicle_count,
         ignored_operation_count: ignored,
         ichiban: IchibanStatus::of(ichiban),
+        carins,
     }
 }
 
@@ -771,6 +811,7 @@ mod tests {
             ],
             links: vec![],
             entries: vec![],
+            car_registrations: vec![],
         }
     }
 
@@ -947,7 +988,7 @@ mod tests {
         assert_eq!(
             v["offices"][0]["vehicles"][2],
             json!({ "vehicle_cd": "7", "vehicle_name": "車7", "operated": false, "crews": [],
-                    "row_key": "vehicle:7", "entries": { "mid": [] } })
+                    "registered_on": null, "row_key": "vehicle:7", "entries": { "mid": [] } })
         );
         assert_eq!(v["offices"][1]["vehicles"], json!([]));
 
@@ -1135,7 +1176,74 @@ mod tests {
             vehicles: vec![vehicle(501, "040", Some("1")), vehicle(503, "7", Some("1"))],
             links: vec![],
             entries: vec![],
+            car_registrations: vec![],
         }
+    }
+
+    /// 車検証の登録年月日より前の日は、その車両を載せない (運行があっても。乗務員は所属未確定へ)
+    #[test]
+    fn vehicles_are_hidden_before_registration() {
+        let mut db = multi_day_db(
+            vec![run(1, 501, Some("2026-12-08T08:00:00Z"), None)],
+            vec![],
+        );
+        db.vehicles.push(vehicle(502, "12", Some("1")));
+        db.vehicles.push(vehicle(504, "9", Some("2")));
+        db.car_registrations = vec![
+            // 501 "車040": 全角・空白混じりの番号。登録日 12/09 (別の行の読めない日は除く)
+            ("車　０４０".into(), Some(d(2026, 12, 9))),
+            ("車040".into(), None),
+            // 503 "車7": 登録日 12/08 (古い方)
+            ("車7".into(), Some(d(2026, 12, 8))),
+            ("車 7".into(), Some(d(2027, 1, 1))),
+            // 502 "車12": 日が読めない → 今どおり
+            ("車12".into(), None),
+            // 504 "車9" (載らない営業所): 登録日前なら件数にも数えない
+            ("車9".into(), Some(d(2026, 12, 9))),
+            // どの車両にも結び付かない
+            ("車99".into(), Some(d(2026, 12, 9))),
+        ];
+
+        // 12/08: 501 は登録日の前日 → 出さない。503 は当日 → 出す
+        let book = build(d(2026, 12, 8), &db, None);
+        let shown: Vec<_> = book.offices[0]
+            .vehicles
+            .iter()
+            .map(|v| (v.vehicle_cd.as_str(), v.registered_on))
+            .collect();
+        assert_eq!(shown, [("12", None), ("7", Some(d(2026, 12, 8)))]);
+        assert_eq!(book.unplaced_vehicle_count, 0);
+        // 501 の運行の乗務員は所属未確定 (車両が載らない)
+        assert_eq!(book.unassigned.len(), 1);
+        assert_eq!(book.unassigned[0].reason, VehicleReason::VehicleUnmapped);
+        assert_eq!(
+            book.carins,
+            CarinsStats {
+                vehicles: 4,
+                linked: 4,
+                hidden: 2
+            }
+        );
+        let v = serde_json::to_value(&book).unwrap();
+        assert_eq!(
+            v["offices"][0]["vehicles"][1]["registered_on"],
+            "2026-12-08"
+        );
+        assert_eq!(v["offices"][0]["vehicles"][0]["registered_on"], Value::Null);
+        assert!(v.get("carins").is_none());
+
+        // 12/09: 登録日の当日 → 出す
+        db.book.operations = vec![run(1, 501, Some("2026-12-09T08:00:00Z"), None)];
+        let book = build(d(2026, 12, 9), &db, None);
+        let shown: Vec<_> = book.offices[0]
+            .vehicles
+            .iter()
+            .map(|v| (v.vehicle_cd.as_str(), v.operated))
+            .collect();
+        assert_eq!(shown, [("040", true), ("12", false), ("7", false)]);
+        assert_eq!(book.unplaced_vehicle_count, 1);
+        assert!(book.unassigned.is_empty());
+        assert_eq!(book.carins.hidden, 0);
     }
 
     #[test]
@@ -1720,6 +1828,7 @@ mod tests {
                 vehicle_name: String::new(),
                 operated: false,
                 crews: vec![],
+                registered_on: None,
                 row_key: String::new(),
                 entries: RowEntries::default(),
             }],

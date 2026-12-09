@@ -31,3 +31,7 @@ path = "crates/tenko-book/src/entry.rs"
 # 一番星の応答の解釈 (3 本とも届いたときだけ使う・上限件数なら truncated)
 [[files]]
 path = "crates/tenko-book/src/ichiban.rs"
+
+# 電子車検証の登録年月日の照合 (純関数。元号の変換・番号の正規化・最も古い登録日・登録日前は出さない)
+[[files]]
+path = "crates/tenko-book/src/carins.rs"

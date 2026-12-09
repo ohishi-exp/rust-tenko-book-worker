@@ -6,7 +6,8 @@
 //! - `GET /api/tenko-book/book?date=YYYY-MM-DD` — その日 (JST) の点呼簿 (点呼の営業所ごとの表と所属未確定。`book::build`)。
 //!   一番星に届かなければ `ichiban.ok = false` で、点呼とデジタコだけで組み立てる (500 にしない)
 //! - `GET /api/tenko-book/vehicle-book?date=YYYY-MM-DD` — その日 (JST) の車両の点呼簿 (1 行 = 車両。営業所ごとの全車両と所属未確定。
-//!   `vehicle_book::build`)。一番星に届かないときの扱いは `/book` と同じ
+//!   `vehicle_book::build`)。一番星に届かないときの扱いは `/book` と同じ。電子車検証の登録年月日より前の日の車両は出さない
+//!   (車両の数・車検証と結び付いた数・外した数を件数だけログに 1 行)
 //! - `GET /api/tenko-book/office-sources` — 対応表の登録画面の材料 (営業所・一番星の部門・デジタコの営業所・対応表)
 //! - `PUT /api/tenko-book/office-sources/{source}/{code}` body `{office_id}` — 対応表の upsert
 //! - `DELETE /api/tenko-book/office-sources/{source}/{code}` — 対応表の 1 行を消す (無くても 204)
@@ -190,7 +191,13 @@ async fn get_vehicle_book(
         Err(_) => return internal(&state, "vehicle-book: db"),
     };
     let ichiban = load_ichiban(&state, date, "vehicle-book: ichiban unavailable").await;
-    Json(vehicle_book::build(date, &db, ichiban.as_ref())).into_response()
+    let book = vehicle_book::build(date, &db, ichiban.as_ref());
+    let c = book.carins;
+    (state.log)(&format!(
+        "vehicle-book: carins vehicles={} linked={} hidden={}",
+        c.vehicles, c.linked, c.hidden
+    ));
+    Json(book).into_response()
 }
 
 async fn get_sources(
@@ -711,6 +718,8 @@ mod tests {
                 }],
                 links: vec![],
                 entries: vec![],
+                // 車検証: 車 "40" の番号 (全角・空白混じり) の登録日 12/01 → 12/07 には出る
+                car_registrations: vec![("車 ４０".into(), NaiveDate::from_ymd_opt(2026, 12, 1))],
             };
             vehicle_book.book.operations = vec![DtakoOp {
                 driver_id: Uuid::from_u128(1),
@@ -1262,7 +1271,33 @@ mod tests {
                      "departure_at": null, "return_at": null }])
         );
         assert_eq!(vehicle["crews"][0]["trips"][0]["customer_name"], "得意先甲");
-        assert!(h.logs().is_empty());
+        // 車検証の登録年月日 (確認用)。ログは件数だけ
+        assert_eq!(vehicle["registered_on"], "2026-12-01");
+        assert!(body.get("carins").is_none());
+        assert_eq!(
+            h.logs(),
+            ["vehicle-book: carins vehicles=1 linked=1 hidden=0"]
+        );
+
+        // 登録日より前の日 → その車両は出さず、乗務員は所属未確定 (一番星の binding 無し)
+        let h = harness(FakeStore::ok(), None);
+        let (status, body) = h
+            .call(
+                "GET",
+                "/api/tenko-book/vehicle-book?date=2026-11-30",
+                &user_headers(),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["offices"][0]["vehicles"], json!([]));
+        assert_eq!(body["unplaced_vehicle_count"], 0);
+        assert_eq!(body["unassigned"][0]["row"]["name"], "佐藤");
+        assert_eq!(body["unassigned"][0]["reason"], "vehicle_unmapped");
+        assert_eq!(
+            h.logs(),
+            ["vehicle-book: carins vehicles=1 linked=1 hidden=1"]
+        );
 
         // 一番星に届かない → 200 のまま ok: false、ログは固定の語だけ
         let h = harness(FakeStore::ok(), Some(FakeIchiban(vec![])));
@@ -1273,7 +1308,13 @@ mod tests {
             body["offices"][0]["vehicles"][0]["crews"][0]["trips"],
             json!([])
         );
-        assert_eq!(h.logs(), ["vehicle-book: ichiban unavailable"]);
+        assert_eq!(
+            h.logs(),
+            [
+                "vehicle-book: ichiban unavailable",
+                "vehicle-book: carins vehicles=1 linked=1 hidden=0"
+            ]
+        );
 
         // 日付が違う → 400 (DB に行かない) / DB の失敗 → 500
         let h = ok_harness();
