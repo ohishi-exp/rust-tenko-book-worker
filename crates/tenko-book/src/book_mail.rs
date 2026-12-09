@@ -5,7 +5,7 @@
 //! 画面 (nuxt-tenko-book の `app/utils/tenko-book-table.ts` の `bookRow`・`buildBookView`) の判定のうち、
 //! メールに要る分だけを写している:
 //!
-//! - 行の並び: 営業所ごとに、車両 (乗務員ごとに 1 行。乗務員が居なければ車両だけの 1 行) → 手で足した行。所属未確定は最後の表
+//! - 行の並び: 営業所ごとに、車両 (乗務員ごとに 1 行。乗務員が居なければ車両だけの 1 行) → 手で足した行。所属未確定は載せない
 //! - 手書き (`entries`) がある欄は手書きを優先 (乗務員・運行状況・乗務前・乗務後。中間は自動と手書きを時刻順に並べる)
 //! - 中間に入れる自動の点呼は、乗務前・乗務後に入らなかった点呼 (`others`) のうち電話点呼だけ
 //! - 運行状況は一番星の「発地→着地」を重ねずに 1 行ずつ (発地も着地も空の明細は出さない)
@@ -23,7 +23,7 @@ use serde_json::Value;
 
 use crate::book::{Row, Tenko, Trip};
 use crate::entry::{EntryValue, RowEntries};
-use crate::vehicle_book::{VehicleBook, VehicleReason};
+use crate::vehicle_book::VehicleBook;
 
 /// 件名の接頭辞
 pub const SUBJECT_PREFIX: &str = "【点呼簿】";
@@ -211,8 +211,6 @@ struct MailRow {
     pre: Option<Cell>,
     mid: Vec<Cell>,
     post: Option<Cell>,
-    /// 所属未確定の理由 (所属未確定の表だけ)
-    reason: Option<&'static str>,
 }
 
 /// 行の材料から表の 1 行 (画面の `bookRow`)。`links` は (乗務前を借りた, 乗務後を借りた)
@@ -255,15 +253,6 @@ fn mail_row(
             links.1,
             date,
         ),
-        reason: None,
-    }
-}
-
-/// 所属未確定の理由の文言 (画面の `REASON_LABELS`)
-fn reason_label(r: VehicleReason) -> &'static str {
-    match r {
-        VehicleReason::NoVehicle => "デジタコの運行なし",
-        VehicleReason::VehicleUnmapped => "車両の営業所が対応表に未登録",
     }
 }
 
@@ -296,7 +285,7 @@ fn lines(values: impl Iterator<Item = String>) -> String {
     values.map(|v| esc(&v)).collect::<Vec<_>>().join("<br>")
 }
 
-fn table(out: &mut String, rows: &[MailRow], with_reason: bool) {
+fn table(out: &mut String, rows: &[MailRow]) {
     let th = |s: &str, attr: &str| format!("<th style=\"{CELL};background:#eee\"{attr}>{s}</th>");
     out.push_str("<table style=\"border-collapse:collapse;font-size:13px\"><thead><tr>");
     for h in ["車番", "乗務員", "運行状況"] {
@@ -305,9 +294,6 @@ fn table(out: &mut String, rows: &[MailRow], with_reason: bool) {
     out.push_str(&th("乗務前", " colspan=\"4\""));
     out.push_str(&th("中間", " colspan=\"2\""));
     out.push_str(&th("乗務後", " colspan=\"4\""));
-    if with_reason {
-        out.push_str(&th("理由", " rowspan=\"2\""));
-    }
     out.push_str("</tr><tr>");
     for h in [
         "時刻",
@@ -334,9 +320,6 @@ fn table(out: &mut String, rows: &[MailRow], with_reason: bool) {
         td(out, &lines(r.mid.iter().map(|c| c.time.clone())), "");
         td(out, &lines(r.mid.iter().map(|c| c.method.clone())), "");
         phase_tds(out, &r.post, staffed);
-        if let Some(reason) = r.reason {
-            td(out, &esc(reason), "");
-        }
         out.push_str("</tr>");
     }
     out.push_str("</tbody></table>");
@@ -358,7 +341,8 @@ pub fn compose(book: &VehicleBook) -> (String, String) {
     if !book.ichiban.ok {
         out.push_str("<p>一番星を読めなかったため、運行状況は手書きの分だけです。</p>");
     }
-    if book.offices.is_empty() && book.unassigned.is_empty() {
+    // 所属未確定 (`book.unassigned`) はメールに載せない (画面だけ)
+    if book.offices.is_empty() {
         out.push_str("<p>この日の点呼簿に載る車両はありません。</p>");
     }
     for o in &book.offices {
@@ -407,20 +391,7 @@ pub fn compose(book: &VehicleBook) -> (String, String) {
                 date,
             ));
         }
-        table(&mut out, &rows, false);
-    }
-    if !book.unassigned.is_empty() {
-        out.push_str("<h2 style=\"font-size:16px\">所属未確定</h2>");
-        let none = RowEntries::default();
-        let rows: Vec<MailRow> = book
-            .unassigned
-            .iter()
-            .map(|u| MailRow {
-                reason: Some(reason_label(u.reason)),
-                ..mail_row("", Some(&u.row), &none, (false, false), date)
-            })
-            .collect();
-        table(&mut out, &rows, true);
+        table(&mut out, &rows);
     }
     out.push_str(
         "<p style=\"color:#666\">このメールは点呼簿から毎朝自動で送っています。</p></body></html>",
@@ -433,7 +404,7 @@ mod tests {
     use super::*;
     use crate::book::{IchibanStatus, SelfDeclaration, Unassigned};
     use crate::vehicle_book::{
-        AddedRow, CrewRow, CrewSource, LinkInfo, OfficeVehicles, VehicleRow,
+        AddedRow, CrewRow, CrewSource, LinkInfo, OfficeVehicles, VehicleReason, VehicleRow,
     };
     use serde_json::json;
     use uuid::Uuid;
@@ -793,7 +764,7 @@ mod tests {
     }
 
     #[test]
-    fn unassigned_table_comes_last_with_reason() {
+    fn unassigned_is_left_out() {
         let mut r = row("未確定 太郎");
         r.pre = Some(tenko("2026-12-07T22:00:00Z", "対面点呼", None));
         let unassigned = vec![
@@ -810,20 +781,26 @@ mod tests {
                 reason: VehicleReason::VehicleUnmapped,
             },
         ];
-        let mut b = book(vec![], unassigned);
+        // 所属未確定しか無い日は「載る車両はありません」で、表も氏名も出さない
+        let mut b = book(vec![], unassigned.clone());
         b.ichiban.ok = false;
         let (_, html) = compose(&b);
         assert!(html.contains("一番星を読めなかったため"));
+        assert!(html.contains("<p>この日の点呼簿に載る車両はありません。</p>"));
+        assert!(!html.contains("所属未確定"));
+        assert!(!html.contains("<table"));
+        assert!(!html.contains("未確定 太郎"));
+        assert!(!html.contains("理由"));
+        // 営業所があれば営業所の表だけ (所属未確定の行は足さない)
+        let (_, html) = compose(&book(
+            vec![office(None, vec![vehicle("車1", vec![crew(row("鈴木"))])])],
+            unassigned,
+        ));
         assert!(!html.contains("載る車両はありません"));
-        assert!(html.contains("<h2 style=\"font-size:16px\">所属未確定</h2>"));
-        assert!(html.contains("rowspan=\"2\">理由</th>"));
-        let c = cells(&html);
-        assert_eq!(c.len(), 14 * 2);
-        assert_eq!(&c[..4], ["", "未確定 太郎", "", "7:00"]);
-        assert_eq!(c[13], "デジタコの運行なし");
-        assert_eq!(c[27], "車両の営業所が対応表に未登録");
-        // 花子の行の乗務前・乗務後
-        assert_eq!(blank_cells(&html), 4 + 8);
+        assert!(!html.contains("所属未確定"));
+        assert!(!html.contains("未確定 花子"));
+        assert_eq!(html.matches("<table").count(), 1);
+        assert_eq!(cells(&html).len(), 13);
     }
 
     #[test]
