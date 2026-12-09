@@ -1439,17 +1439,23 @@ pub(crate) mod tests {
         let mut store = FakeStore::ok();
         store.linked_fails = true;
         let h = harness(store, Some(fake()));
+        let mut got = vec![];
         for (method, path, body) in managed_routes() {
-            let got = h.call(method, path, &user_headers(), body.as_deref()).await;
-            assert_eq!(
-                got,
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    json!({ "error": "internal_error" })
-                ),
-                "{method} {path}"
-            );
+            let (status, resp) = h.call(method, path, &user_headers(), body.as_deref()).await;
+            got.push((method, path, status, resp));
         }
+        let want: Vec<_> = managed_routes()
+            .into_iter()
+            .map(|(method, path, _)| {
+                (
+                    method,
+                    path,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "error": "internal_error" }),
+                )
+            })
+            .collect();
+        assert_eq!(got, want);
         assert!(h.calls().is_empty());
         assert_eq!(h.logs().len(), managed_routes().len());
         assert!(h.logs().iter().all(|l| l == "manager: db"));
