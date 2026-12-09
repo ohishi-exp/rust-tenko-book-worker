@@ -14,8 +14,19 @@
 //!   previous_label, changed_by_name}` — 空欄の乗務前・乗務後に別の運行の点呼を手で借りる (1 行足すだけ。
 //!   `tenko_record_id: null` は借りるのをやめる)。201 で足した行
 //! - `GET /api/tenko-book/tenko-links?date=YYYY-MM-DD&unko_no=…&employee_id=…` — その行の履歴 (新しい順)
+//! - `POST /api/tenko-book/tenko-locations` body `{tenko_record_id, office_id, reason, previous_label, changed_by_name}` —
+//!   過去の点呼の場所 (点呼の営業所) を登録する (1 行足すだけ。`office_id: null` は登録をやめる)。201 で足した行
+//! - `POST /api/tenko-book/tenko-locations/bulk` body `{date, reason, changed_by_name}` — その日 (JST) の点呼のうち、
+//!   記録の場所が空で、まだ登録が無く、端末の営業所が 1 つに決まるものを全部その営業所で登録する (`book::location_plan`)。
+//!   `{registered, skipped_ambiguous}`
+//! - `GET /api/tenko-book/tenko-locations?tenko_record_id=…` — その点呼の場所の登録の履歴 (新しい順)
+//! - `POST /api/tenko-book/entries` body `{work_date, row_key, slot, entry_key, content, reason, previous_label,
+//!   changed_by_name}` — 点呼簿の行の欄に手で書き足す (1 行足すだけ。`content: null` は手書きを消す。形は
+//!   `entry::check_content`)。201 で足した行
+//! - `GET /api/tenko-book/entries?date=YYYY-MM-DD&row_key=…&slot=…&entry_key=…` — その欄の手書きの履歴 (新しい順)
 //!
-//! 対応表と手で借りる点呼の書き込みは role が admin か manager のときだけ (それ以外 403)。読みは認可の内側の誰でも。
+//! 対応表・手で借りる点呼・場所の登録・手書きの書き込みは role が admin か manager のときだけ (それ以外 403)。
+//! 読みは認可の内側の誰でも。
 //! 応答とログには固定の語だけを出す (識別子・入力値・生のエラー文を出さない)。
 //!
 //! 新しい口は認可の内側 (`tenant_router`) に足す。
@@ -27,7 +38,7 @@ use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, put};
+use axum::routing::{get, post, put};
 use axum::{middleware, Extension, Json, Router};
 use chrono::NaiveDate;
 use serde::Deserialize;
@@ -35,9 +46,10 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::auth::require_auth_user;
-use crate::book::{self, is_source, jst_day_range, Source};
+use crate::book::{self, is_source, jst_day_range, location_plan, Source};
+use crate::entry::{check_content, EntrySlot};
 use crate::ichiban::{self, IchibanApi};
-use crate::pg::{NewTenkoLink, Store};
+use crate::pg::{NewEntry, NewLocation, NewTenkoLink, Store};
 use crate::vehicle_book::{self, LinkKind};
 
 /// 認可の外に置く唯一の口 (worker はこの path だけ DB に繋がない)
@@ -78,6 +90,15 @@ fn tenant_router() -> Router<BookState> {
             put(put_source).delete(delete_source),
         )
         .route("/tenko-book/tenko-links", get(get_links).post(post_link))
+        .route(
+            "/tenko-book/tenko-locations",
+            get(get_locations).post(post_location),
+        )
+        .route(
+            "/tenko-book/tenko-locations/bulk",
+            post(post_locations_bulk),
+        )
+        .route("/tenko-book/entries", get(get_entries).post(post_entry))
         .route_layer(middleware::from_fn(require_auth_user))
         .layer(middleware::from_fn(require_tenant_header))
 }
@@ -91,7 +112,7 @@ fn internal(state: &BookState, what: &str) -> Response {
     error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
 }
 
-/// 対応表・手で借りる点呼を書ける人 (role が admin か manager)
+/// 対応表・手で借りる点呼・場所の登録・手書きを書ける人 (role が admin か manager)
 fn can_write(user: &AuthUser) -> bool {
     matches!(user.role.as_str(), "admin" | "manager")
 }
@@ -319,11 +340,7 @@ async fn post_link(
         .add_tenko_link(user.tenant_id, link.clone())
         .await
     {
-        Ok(Some(created_at)) => {
-            let mut v = serde_json::to_value(&link).unwrap_or_default();
-            v["created_at"] = json!(created_at);
-            (StatusCode::CREATED, Json(v)).into_response()
-        }
+        Ok(Some(created_at)) => created(&link, created_at),
         Ok(None) => error(StatusCode::BAD_REQUEST, "invalid_employee"),
         Err(_) => internal(&state, "tenko-links: db"),
     }
@@ -365,13 +382,245 @@ async fn get_links(
     }
 }
 
+#[derive(Deserialize)]
+struct LocationBody {
+    tenko_record_id: Uuid,
+    office_id: Option<Uuid>,
+    reason: String,
+    previous_label: String,
+    changed_by_name: String,
+}
+
+/// 書き込みの body の理由と変えた人 (前後の空白を除いて空でないこと)
+fn who(reason: &str, changed_by_name: &str) -> Result<(String, String), &'static str> {
+    Ok((
+        non_empty(reason).ok_or("invalid_reason")?,
+        non_empty(changed_by_name).ok_or("invalid_changed_by_name")?,
+    ))
+}
+
+/// 201 で、足した行に created_at を足して返す
+fn created<T: serde::Serialize>(row: &T, created_at: chrono::DateTime<chrono::Utc>) -> Response {
+    let mut v = serde_json::to_value(row).unwrap_or_default();
+    v["created_at"] = json!(created_at);
+    (StatusCode::CREATED, Json(v)).into_response()
+}
+
+async fn post_location(
+    State(state): State<BookState>,
+    Extension(user): Extension<AuthUser>,
+    body: Result<Json<LocationBody>, JsonRejection>,
+) -> Response {
+    if !can_write(&user) {
+        return error(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let Ok(Json(b)) = body else {
+        return error(StatusCode::BAD_REQUEST, "invalid_body");
+    };
+    let (reason, changed_by_name) = match who(&b.reason, &b.changed_by_name) {
+        Ok(w) => w,
+        Err(code) => return error(StatusCode::BAD_REQUEST, code),
+    };
+    match state
+        .store
+        .tenko_record(user.tenant_id, b.tenko_record_id)
+        .await
+    {
+        Ok(Some(_)) => {}
+        Ok(None) => return error(StatusCode::BAD_REQUEST, "invalid_tenko_record"),
+        Err(_) => return internal(&state, "tenko-locations: db"),
+    }
+    let loc = NewLocation {
+        tenko_record_id: b.tenko_record_id,
+        office_id: b.office_id,
+        reason,
+        previous_label: b.previous_label,
+        changed_by_user_id: user.user_id,
+        changed_by_name,
+    };
+    match state.store.add_location(user.tenant_id, loc.clone()).await {
+        Ok(Some(at)) => created(&loc, at),
+        Ok(None) => error(StatusCode::BAD_REQUEST, "invalid_office"),
+        Err(_) => internal(&state, "tenko-locations: db"),
+    }
+}
+
+#[derive(Deserialize)]
+struct BulkLocationBody {
+    date: NaiveDate,
+    reason: String,
+    changed_by_name: String,
+}
+
+async fn post_locations_bulk(
+    State(state): State<BookState>,
+    Extension(user): Extension<AuthUser>,
+    body: Result<Json<BulkLocationBody>, JsonRejection>,
+) -> Response {
+    if !can_write(&user) {
+        return error(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let Ok(Json(b)) = body else {
+        return error(StatusCode::BAD_REQUEST, "invalid_body");
+    };
+    let (reason, changed_by_name) = match who(&b.reason, &b.changed_by_name) {
+        Ok(w) => w,
+        Err(code) => return error(StatusCode::BAD_REQUEST, code),
+    };
+    let candidates = match state
+        .store
+        .location_candidates(user.tenant_id, b.date)
+        .await
+    {
+        Ok(c) => c,
+        Err(_) => return internal(&state, "tenko-locations: db"),
+    };
+    let plan = location_plan(&candidates);
+    // 前の値は記録の場所 (空)
+    let locs = plan
+        .targets
+        .iter()
+        .map(|&(tenko_record_id, office)| NewLocation {
+            tenko_record_id,
+            office_id: Some(office),
+            reason: reason.clone(),
+            previous_label: String::new(),
+            changed_by_user_id: user.user_id,
+            changed_by_name: changed_by_name.clone(),
+        })
+        .collect();
+    match state.store.add_locations(user.tenant_id, locs).await {
+        Ok(n) => Json(json!({ "registered": n, "skipped_ambiguous": plan.skipped_ambiguous }))
+            .into_response(),
+        Err(_) => internal(&state, "tenko-locations: db"),
+    }
+}
+
+#[derive(Deserialize)]
+struct LocationsQuery {
+    tenko_record_id: Option<Uuid>,
+}
+
+async fn get_locations(
+    State(state): State<BookState>,
+    Extension(user): Extension<AuthUser>,
+    query: Result<Query<LocationsQuery>, QueryRejection>,
+) -> Response {
+    let Some(id) = query.ok().and_then(|Query(q)| q.tenko_record_id) else {
+        return error(StatusCode::BAD_REQUEST, "invalid_query");
+    };
+    match state.store.tenko_locations(user.tenant_id, id).await {
+        Ok(locations) => Json(json!({ "locations": locations })).into_response(),
+        Err(_) => internal(&state, "tenko-locations: db"),
+    }
+}
+
+#[derive(Deserialize)]
+struct EntryBody {
+    work_date: NaiveDate,
+    row_key: String,
+    slot: String,
+    #[serde(default)]
+    entry_key: String,
+    content: Option<Value>,
+    reason: String,
+    previous_label: String,
+    changed_by_name: String,
+}
+
+/// body を確かめて足す行にする (DB を見ない検査だけ)
+fn new_entry(b: EntryBody, user: &AuthUser) -> Result<NewEntry, &'static str> {
+    let row_key = non_empty(&b.row_key).ok_or("invalid_row_key")?;
+    let slot = EntrySlot::parse(&b.slot).ok_or("invalid_slot")?;
+    let entry_key = b.entry_key.trim().to_owned();
+    let content = check_content(slot, &entry_key, b.content)?;
+    let (reason, changed_by_name) = who(&b.reason, &b.changed_by_name)?;
+    Ok(NewEntry {
+        work_date: b.work_date,
+        row_key,
+        slot,
+        entry_key,
+        content,
+        reason,
+        previous_label: b.previous_label,
+        changed_by_user_id: user.user_id,
+        changed_by_name,
+    })
+}
+
+async fn post_entry(
+    State(state): State<BookState>,
+    Extension(user): Extension<AuthUser>,
+    body: Result<Json<EntryBody>, JsonRejection>,
+) -> Response {
+    if !can_write(&user) {
+        return error(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let Ok(Json(body)) = body else {
+        return error(StatusCode::BAD_REQUEST, "invalid_body");
+    };
+    let entry = match new_entry(body, &user) {
+        Ok(e) => e,
+        Err(code) => return error(StatusCode::BAD_REQUEST, code),
+    };
+    match state.store.add_entry(user.tenant_id, entry.clone()).await {
+        Ok(at) => created(&entry, at),
+        Err(_) => internal(&state, "entries: db"),
+    }
+}
+
+#[derive(Deserialize)]
+struct EntriesQuery {
+    date: Option<String>,
+    row_key: Option<String>,
+    slot: Option<String>,
+    entry_key: Option<String>,
+}
+
+async fn get_entries(
+    State(state): State<BookState>,
+    Extension(user): Extension<AuthUser>,
+    query: Result<Query<EntriesQuery>, QueryRejection>,
+) -> Response {
+    let Ok(Query(q)) = query else {
+        return error(StatusCode::BAD_REQUEST, "invalid_query");
+    };
+    let Some(date) = q
+        .date
+        .and_then(|d| NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok())
+    else {
+        return error(StatusCode::BAD_REQUEST, "invalid_date");
+    };
+    let Some(row_key) = q.row_key.as_deref().and_then(non_empty) else {
+        return error(StatusCode::BAD_REQUEST, "invalid_row_key");
+    };
+    let Some(slot) = q.slot.as_deref().and_then(EntrySlot::parse) else {
+        return error(StatusCode::BAD_REQUEST, "invalid_slot");
+    };
+    let entry_key = q.entry_key.unwrap_or_default().trim().to_owned();
+    if let Err(code) = check_content(slot, &entry_key, None) {
+        return error(StatusCode::BAD_REQUEST, code);
+    }
+    match state
+        .store
+        .entries(user.tenant_id, date, row_key, slot, entry_key)
+        .await
+    {
+        Ok(entries) => Json(json!({ "entries": entries })).into_response(),
+        Err(_) => internal(&state, "entries: db"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::book::DtakoOp;
+    use crate::book::LocationCandidate;
     use crate::book::{DbBook, Employee, Office, TenkoRec};
     use crate::ichiban::tests::{fake, FakeIchiban};
-    use crate::pg::{SourcesData, StoreError, TenkoLinkHistory, TenkoRecordRef};
+    use crate::pg::{
+        EntryHistory, LocationHistory, SourcesData, StoreError, TenkoLinkHistory, TenkoRecordRef,
+    };
     use crate::vehicle_book::{DbVehicleBook, DtakoVehicle};
     use axum::body::{to_bytes, Body};
     use axum::http::Request;
@@ -394,6 +643,12 @@ mod tests {
         tenko_record: Result<Option<TenkoRecordRef>, StoreError>,
         add_link: Result<Option<DateTime<Utc>>, StoreError>,
         links: Result<Vec<TenkoLinkHistory>, StoreError>,
+        add_location: Result<Option<DateTime<Utc>>, StoreError>,
+        candidates: Result<Vec<LocationCandidate>, StoreError>,
+        add_locations: Result<u64, StoreError>,
+        locations: Result<Vec<LocationHistory>, StoreError>,
+        add_entry: Result<DateTime<Utc>, StoreError>,
+        entries: Result<Vec<EntryHistory>, StoreError>,
         calls: Mutex<Vec<String>>,
     }
 
@@ -420,6 +675,7 @@ mod tests {
                     diastolic: None,
                     location: None,
                     device_offices: vec![],
+                    registered_location: None,
                 }],
                 employees: vec![Employee {
                     id: Uuid::from_u128(1),
@@ -444,6 +700,7 @@ mod tests {
                     office_cd: Some("1".into()),
                 }],
                 links: vec![],
+                entries: vec![],
             };
             vehicle_book.book.operations = vec![DtakoOp {
                 driver_id: Uuid::from_u128(1),
@@ -495,6 +752,34 @@ mod tests {
                     changed_by_name: "管理者甲".into(),
                     created_at: "2026-12-09T01:02:03Z".parse().unwrap(),
                 }]),
+                add_location: Ok(Some("2026-12-09T01:02:03Z".parse().unwrap())),
+                // 1 つに決まる 2 件・複数 1 件・既に登録あり 1 件
+                candidates: Ok(vec![
+                    candidate(701, &[OFFICE]),
+                    candidate(702, &[OFFICE]),
+                    candidate(703, &[OFFICE, USER]),
+                    LocationCandidate {
+                        registered: true,
+                        ..candidate(704, &[OFFICE])
+                    },
+                ]),
+                add_locations: Ok(2),
+                locations: Ok(vec![LocationHistory {
+                    office_id: Some(OFFICE.parse().unwrap()),
+                    office_name: Some("本社".into()),
+                    reason: "端末の登録漏れ".into(),
+                    previous_label: "".into(),
+                    changed_by_name: "管理者甲".into(),
+                    created_at: "2026-12-09T01:02:03Z".parse().unwrap(),
+                }]),
+                add_entry: Ok("2026-12-09T01:02:03Z".parse().unwrap()),
+                entries: Ok(vec![EntryHistory {
+                    content: Some(json!({ "time": "07:00" })),
+                    reason: "電話点呼".into(),
+                    previous_label: "".into(),
+                    changed_by_name: "管理者甲".into(),
+                    created_at: "2026-12-09T01:02:03Z".parse().unwrap(),
+                }]),
                 calls: Mutex::new(vec![]),
             }
         }
@@ -509,6 +794,12 @@ mod tests {
                 tenko_record: Err(StoreError),
                 add_link: Err(StoreError),
                 links: Err(StoreError),
+                add_location: Err(StoreError),
+                candidates: Err(StoreError),
+                add_locations: Err(StoreError),
+                locations: Err(StoreError),
+                add_entry: Err(StoreError),
+                entries: Err(StoreError),
                 calls: Mutex::new(vec![]),
             }
         }
@@ -591,6 +882,90 @@ mod tests {
             self.call(format!("links {t} {d} {unko_no} {employee_id}"));
             let r = self.links.clone();
             Box::pin(async move { r })
+        }
+
+        fn add_location(
+            &self,
+            t: Uuid,
+            l: NewLocation,
+        ) -> BoxFuture<'_, Result<Option<DateTime<Utc>>, StoreError>> {
+            self.call(format!(
+                "add_location {t} {}",
+                serde_json::to_value(&l).unwrap()
+            ));
+            let r = self.add_location;
+            Box::pin(async move { r })
+        }
+
+        fn location_candidates(
+            &self,
+            t: Uuid,
+            d: NaiveDate,
+        ) -> BoxFuture<'_, Result<Vec<LocationCandidate>, StoreError>> {
+            self.call(format!("candidates {t} {d}"));
+            let r = self.candidates.clone();
+            Box::pin(async move { r })
+        }
+
+        fn add_locations(
+            &self,
+            t: Uuid,
+            locs: Vec<NewLocation>,
+        ) -> BoxFuture<'_, Result<u64, StoreError>> {
+            self.call(format!(
+                "add_locations {t} {}",
+                serde_json::to_value(&locs).unwrap()
+            ));
+            let r = self.add_locations;
+            Box::pin(async move { r })
+        }
+
+        fn tenko_locations(
+            &self,
+            t: Uuid,
+            id: Uuid,
+        ) -> BoxFuture<'_, Result<Vec<LocationHistory>, StoreError>> {
+            self.call(format!("locations {t} {id}"));
+            let r = self.locations.clone();
+            Box::pin(async move { r })
+        }
+
+        fn add_entry(
+            &self,
+            t: Uuid,
+            e: NewEntry,
+        ) -> BoxFuture<'_, Result<DateTime<Utc>, StoreError>> {
+            self.call(format!(
+                "add_entry {t} {}",
+                serde_json::to_value(&e).unwrap()
+            ));
+            let r = self.add_entry;
+            Box::pin(async move { r })
+        }
+
+        fn entries(
+            &self,
+            t: Uuid,
+            d: NaiveDate,
+            row_key: String,
+            slot: EntrySlot,
+            entry_key: String,
+        ) -> BoxFuture<'_, Result<Vec<EntryHistory>, StoreError>> {
+            self.call(format!(
+                "entries {t} {d} {row_key} {} [{entry_key}]",
+                slot.as_str()
+            ));
+            let r = self.entries.clone();
+            Box::pin(async move { r })
+        }
+    }
+
+    fn candidate(n: u128, offices: &[&str]) -> LocationCandidate {
+        LocationCandidate {
+            tenko_record_id: Uuid::from_u128(n),
+            location: None,
+            registered: false,
+            device_offices: offices.iter().map(|o| o.parse().unwrap()).collect(),
         }
     }
 
@@ -721,6 +1096,11 @@ mod tests {
                 "/api/tenko-book/tenko-links?date=2026-12-07&unko_no=U1",
             ),
             ("POST", "/api/tenko-book/tenko-links"),
+            ("GET", "/api/tenko-book/tenko-locations?tenko_record_id=x"),
+            ("POST", "/api/tenko-book/tenko-locations"),
+            ("POST", "/api/tenko-book/tenko-locations/bulk"),
+            ("GET", "/api/tenko-book/entries?date=2026-12-07"),
+            ("POST", "/api/tenko-book/entries"),
         ] {
             let (status, _) = h.call(method, path, &[("X-Tenant-ID", TENANT)], None).await;
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
@@ -1348,5 +1728,495 @@ mod tests {
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(body, json!({ "error": "internal_error" }));
         assert_eq!(h.logs(), ["tenko-links: db"]);
+    }
+
+    const LOCATIONS: &str = "/api/tenko-book/tenko-locations";
+
+    fn location_body(patch: Value) -> String {
+        let mut v = json!({
+            "tenko_record_id": REC, "office_id": OFFICE, "reason": " 端末の登録漏れ ",
+            "previous_label": "釧路 (補い)", "changed_by_name": " 管理者甲 ",
+        });
+        for (k, x) in patch.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        v.to_string()
+    }
+
+    #[tokio::test]
+    async fn post_location_adds_a_row_for_admin_and_manager() {
+        for (role, patch, office) in [
+            ("admin", json!({}), json!(OFFICE)),
+            // null は登録をやめる
+            ("manager", json!({ "office_id": null }), Value::Null),
+        ] {
+            let h = ok_harness();
+            let (status, resp) = h
+                .call(
+                    "POST",
+                    LOCATIONS,
+                    &headers_as(role),
+                    Some(&location_body(patch)),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{role}");
+            let want = json!({
+                "tenko_record_id": REC, "office_id": office, "reason": "端末の登録漏れ",
+                "previous_label": "釧路 (補い)", "changed_by_user_id": USER,
+                "changed_by_name": "管理者甲",
+            });
+            let mut with_created = want.clone();
+            with_created["created_at"] = json!("2026-12-09T01:02:03Z");
+            assert_eq!(resp, with_created);
+            assert_eq!(
+                h.calls(),
+                [
+                    format!("tenko_record {TENANT} {REC}"),
+                    format!("add_location {TENANT} {want}"),
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn post_location_rejects() {
+        let cases = [
+            (
+                user_headers(),
+                location_body(json!({})),
+                StatusCode::FORBIDDEN,
+                "forbidden",
+            ),
+            (
+                headers_as("admin"),
+                "{}".to_owned(),
+                StatusCode::BAD_REQUEST,
+                "invalid_body",
+            ),
+            (
+                headers_as("admin"),
+                location_body(json!({ "office_id": "x" })),
+                StatusCode::BAD_REQUEST,
+                "invalid_body",
+            ),
+            (
+                headers_as("admin"),
+                location_body(json!({ "reason": " " })),
+                StatusCode::BAD_REQUEST,
+                "invalid_reason",
+            ),
+            (
+                headers_as("admin"),
+                location_body(json!({ "changed_by_name": "" })),
+                StatusCode::BAD_REQUEST,
+                "invalid_changed_by_name",
+            ),
+        ];
+        let h = ok_harness();
+        for (headers, body, want, code) in cases {
+            let (status, resp) = h.call("POST", LOCATIONS, &headers, Some(&body)).await;
+            assert_eq!(status, want, "{body}");
+            assert_eq!(resp, json!({ "error": code }));
+        }
+        assert!(h.calls().is_empty());
+
+        // 点呼がテナントのものでない・営業所がテナントのものでない → 400 / DB の失敗 → 500
+        let mut no_rec = FakeStore::ok();
+        no_rec.tenko_record = Ok(None);
+        let mut no_office = FakeStore::ok();
+        no_office.add_location = Ok(None);
+        let mut add_fails = FakeStore::ok();
+        add_fails.add_location = Err(StoreError);
+        for (store, want, code, calls) in [
+            (no_rec, StatusCode::BAD_REQUEST, "invalid_tenko_record", 1),
+            (no_office, StatusCode::BAD_REQUEST, "invalid_office", 2),
+            (
+                FakeStore::failing(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                1,
+            ),
+            (
+                add_fails,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                2,
+            ),
+        ] {
+            let h = harness(store, None);
+            let (status, resp) = h
+                .call(
+                    "POST",
+                    LOCATIONS,
+                    &headers_as("admin"),
+                    Some(&location_body(json!({}))),
+                )
+                .await;
+            assert_eq!(status, want, "{code}");
+            assert_eq!(resp, json!({ "error": code }));
+            assert_eq!(h.calls().len(), calls, "{code}");
+            if want == StatusCode::INTERNAL_SERVER_ERROR {
+                assert_eq!(h.logs(), ["tenko-locations: db"]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bulk_registers_only_single_device_office() {
+        let path = "/api/tenko-book/tenko-locations/bulk";
+        let body = r#"{"date":"2026-12-07","reason":" 一括 ","changed_by_name":" 管理者甲 "}"#;
+        let h = ok_harness();
+        let (status, resp) = h
+            .call("POST", path, &headers_as("manager"), Some(body))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(resp, json!({ "registered": 2, "skipped_ambiguous": 1 }));
+        let row = |n: u128| {
+            json!({
+                "tenko_record_id": Uuid::from_u128(n), "office_id": OFFICE, "reason": "一括",
+                "previous_label": "", "changed_by_user_id": USER, "changed_by_name": "管理者甲",
+            })
+        };
+        assert_eq!(
+            h.calls(),
+            [
+                format!("candidates {TENANT} 2026-12-07"),
+                format!("add_locations {TENANT} {}", json!([row(701), row(702)])),
+            ]
+        );
+
+        for (headers, body, want, code) in [
+            (user_headers(), body, StatusCode::FORBIDDEN, "forbidden"),
+            (
+                headers_as("admin"),
+                r#"{"date":"x"}"#,
+                StatusCode::BAD_REQUEST,
+                "invalid_body",
+            ),
+            (
+                headers_as("admin"),
+                r#"{"date":"2026-12-07","reason":"","changed_by_name":"甲"}"#,
+                StatusCode::BAD_REQUEST,
+                "invalid_reason",
+            ),
+            (
+                headers_as("admin"),
+                r#"{"date":"2026-12-07","reason":"一括","changed_by_name":" "}"#,
+                StatusCode::BAD_REQUEST,
+                "invalid_changed_by_name",
+            ),
+        ] {
+            let h = ok_harness();
+            let (status, resp) = h.call("POST", path, &headers, Some(body)).await;
+            assert_eq!(status, want, "{body}");
+            assert_eq!(resp, json!({ "error": code }));
+            assert!(h.calls().is_empty());
+        }
+
+        // 材料の読みの失敗・足すときの失敗 → 500
+        let mut add_fails = FakeStore::ok();
+        add_fails.add_locations = Err(StoreError);
+        for store in [FakeStore::failing(), add_fails] {
+            let h = harness(store, None);
+            let (status, resp) = h.call("POST", path, &headers_as("admin"), Some(body)).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(resp, json!({ "error": "internal_error" }));
+            assert_eq!(h.logs(), ["tenko-locations: db"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn get_locations_lists_history() {
+        let h = ok_harness();
+        let path = format!("{LOCATIONS}?tenko_record_id={REC}");
+        let (status, body) = h.call("GET", &path, &user_headers(), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(h.calls(), [format!("locations {TENANT} {REC}")]);
+        assert_eq!(
+            body,
+            json!({ "locations": [{
+                "office_id": OFFICE, "office_name": "本社", "reason": "端末の登録漏れ",
+                "previous_label": "", "changed_by_name": "管理者甲",
+                "created_at": "2026-12-09T01:02:03Z",
+            }] })
+        );
+        for path in [
+            LOCATIONS.to_owned(),
+            format!("{LOCATIONS}?tenko_record_id=x"),
+        ] {
+            let h = ok_harness();
+            let (status, body) = h.call("GET", &path, &user_headers(), None).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+            assert_eq!(body, json!({ "error": "invalid_query" }));
+            assert!(h.calls().is_empty());
+        }
+        let h = harness(FakeStore::failing(), None);
+        let (status, body) = h.call("GET", &path, &user_headers(), None).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body, json!({ "error": "internal_error" }));
+        assert_eq!(h.logs(), ["tenko-locations: db"]);
+    }
+
+    const ENTRIES: &str = "/api/tenko-book/entries";
+
+    fn entry_body(patch: Value) -> String {
+        let mut v = json!({
+            "work_date": "2026-12-07", "row_key": " U1 ", "slot": "pre", "entry_key": "",
+            "content": { "time": "07:00", "method": 2 }, "reason": " 電話点呼 ",
+            "previous_label": "", "changed_by_name": " 管理者甲 ",
+        });
+        for (k, x) in patch.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        v.to_string()
+    }
+
+    #[tokio::test]
+    async fn post_entry_adds_a_row_for_admin_and_manager() {
+        for (role, patch, slot, key, content) in [
+            (
+                "admin",
+                json!({}),
+                "pre",
+                "",
+                json!({ "time": "07:00", "method": 2 }),
+            ),
+            (
+                "manager",
+                json!({ "slot": "mid", "entry_key": " m1 ", "content": null }),
+                "mid",
+                "m1",
+                Value::Null,
+            ),
+            // entry_key が無ければ空
+            (
+                "admin",
+                json!({ "slot": "crew", "content": { "name": "佐藤" } }),
+                "crew",
+                "",
+                json!({ "name": "佐藤" }),
+            ),
+        ] {
+            let mut v: Value = serde_json::from_str(&entry_body(patch)).unwrap();
+            if slot == "crew" {
+                v.as_object_mut().unwrap().remove("entry_key");
+            }
+            let h = ok_harness();
+            let (status, resp) = h
+                .call("POST", ENTRIES, &headers_as(role), Some(&v.to_string()))
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{role} {slot}");
+            let want = json!({
+                "work_date": "2026-12-07", "row_key": "U1", "slot": slot, "entry_key": key,
+                "content": content, "reason": "電話点呼", "previous_label": "",
+                "changed_by_user_id": USER, "changed_by_name": "管理者甲",
+            });
+            let mut with_created = want.clone();
+            with_created["created_at"] = json!("2026-12-09T01:02:03Z");
+            assert_eq!(resp, with_created);
+            assert_eq!(h.calls(), [format!("add_entry {TENANT} {want}")]);
+        }
+    }
+
+    #[tokio::test]
+    async fn post_entry_rejects() {
+        let admin = headers_as("admin");
+        let cases = [
+            (
+                user_headers(),
+                entry_body(json!({})),
+                StatusCode::FORBIDDEN,
+                "forbidden",
+            ),
+            (
+                admin.clone(),
+                "{}".to_owned(),
+                StatusCode::BAD_REQUEST,
+                "invalid_body",
+            ),
+            (
+                admin.clone(),
+                entry_body(json!({ "work_date": "x" })),
+                StatusCode::BAD_REQUEST,
+                "invalid_body",
+            ),
+            (
+                admin.clone(),
+                entry_body(json!({ "row_key": " " })),
+                StatusCode::BAD_REQUEST,
+                "invalid_row_key",
+            ),
+            (
+                admin.clone(),
+                entry_body(json!({ "slot": "normal" })),
+                StatusCode::BAD_REQUEST,
+                "invalid_slot",
+            ),
+            (
+                admin.clone(),
+                entry_body(json!({ "slot": "mid", "entry_key": " " })),
+                StatusCode::BAD_REQUEST,
+                "invalid_entry_key",
+            ),
+            (
+                admin.clone(),
+                entry_body(json!({ "entry_key": "k" })),
+                StatusCode::BAD_REQUEST,
+                "invalid_entry_key",
+            ),
+            (
+                admin.clone(),
+                entry_body(json!({ "content": { "time": "7:00" } })),
+                StatusCode::BAD_REQUEST,
+                "invalid_content",
+            ),
+            (
+                admin.clone(),
+                entry_body(json!({ "slot": "status", "content": { "name": "x" } })),
+                StatusCode::BAD_REQUEST,
+                "invalid_content",
+            ),
+            (
+                admin.clone(),
+                entry_body(json!({ "reason": "" })),
+                StatusCode::BAD_REQUEST,
+                "invalid_reason",
+            ),
+            (
+                admin.clone(),
+                entry_body(json!({ "changed_by_name": " " })),
+                StatusCode::BAD_REQUEST,
+                "invalid_changed_by_name",
+            ),
+        ];
+        let h = ok_harness();
+        for (headers, body, want, code) in cases {
+            let (status, resp) = h.call("POST", ENTRIES, &headers, Some(&body)).await;
+            assert_eq!(status, want, "{body}");
+            assert_eq!(resp, json!({ "error": code }));
+        }
+        assert!(h.calls().is_empty());
+
+        let h = harness(FakeStore::failing(), None);
+        let (status, resp) = h
+            .call("POST", ENTRIES, &admin, Some(&entry_body(json!({}))))
+            .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(resp, json!({ "error": "internal_error" }));
+        assert_eq!(h.logs(), ["entries: db"]);
+    }
+
+    #[tokio::test]
+    async fn get_entries_lists_history() {
+        let h = ok_harness();
+        let path = format!("{ENTRIES}?date=2026-12-07&row_key=vehicle%3A7&slot=pre");
+        let (status, body) = h.call("GET", &path, &user_headers(), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            h.calls(),
+            [format!("entries {TENANT} 2026-12-07 vehicle:7 pre []")]
+        );
+        assert_eq!(
+            body,
+            json!({ "entries": [{
+                "content": { "time": "07:00" }, "reason": "電話点呼", "previous_label": "",
+                "changed_by_name": "管理者甲", "created_at": "2026-12-09T01:02:03Z",
+            }] })
+        );
+        let h = ok_harness();
+        let mid = format!("{ENTRIES}?date=2026-12-07&row_key=U1&slot=mid&entry_key=m1");
+        let (status, _) = h.call("GET", &mid, &user_headers(), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            h.calls(),
+            [format!("entries {TENANT} 2026-12-07 U1 mid [m1]")]
+        );
+
+        for (path, code) in [
+            (format!("{ENTRIES}?row_key=U1&slot=pre"), "invalid_date"),
+            (
+                format!("{ENTRIES}?date=x&row_key=U1&slot=pre"),
+                "invalid_date",
+            ),
+            (
+                format!("{ENTRIES}?date=2026-12-07&slot=pre"),
+                "invalid_row_key",
+            ),
+            (
+                format!("{ENTRIES}?date=2026-12-07&row_key=%20&slot=pre"),
+                "invalid_row_key",
+            ),
+            (
+                format!("{ENTRIES}?date=2026-12-07&row_key=U1"),
+                "invalid_slot",
+            ),
+            (
+                format!("{ENTRIES}?date=2026-12-07&row_key=U1&slot=x"),
+                "invalid_slot",
+            ),
+            (
+                format!("{ENTRIES}?date=2026-12-07&row_key=U1&slot=mid"),
+                "invalid_entry_key",
+            ),
+            (
+                format!("{ENTRIES}?date=2026-12-07&row_key=U1&slot=pre&entry_key=k"),
+                "invalid_entry_key",
+            ),
+            (
+                format!("{ENTRIES}?date=2026-12-07&row_key=U1&slot=pre&date=2026-12-08"),
+                "invalid_query",
+            ),
+        ] {
+            let h = ok_harness();
+            let (status, body) = h.call("GET", &path, &user_headers(), None).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+            assert_eq!(body, json!({ "error": code }));
+            assert!(h.calls().is_empty());
+        }
+
+        let h = harness(FakeStore::failing(), None);
+        let (status, body) = h.call("GET", &path, &user_headers(), None).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body, json!({ "error": "internal_error" }));
+        assert_eq!(h.logs(), ["entries: db"]);
+    }
+
+    /// 手書きは /vehicle-book の行に row_key で付く (車両の行にも)
+    #[tokio::test]
+    async fn vehicle_book_carries_row_key_and_entries() {
+        use crate::entry::BookEntry;
+        let mut store = FakeStore::ok();
+        let entry = |row: &str, slot, c: Value| BookEntry {
+            row_key: row.into(),
+            slot,
+            entry_key: String::new(),
+            content: Some(c),
+            reason: "電話点呼".into(),
+            changed_by_name: "管理者甲".into(),
+            created_at: "2026-12-09T01:02:03Z".parse().unwrap(),
+        };
+        store.vehicle_book.as_mut().unwrap().entries = vec![
+            entry("U1", EntrySlot::Pre, json!({ "time": "07:00" })),
+            entry("vehicle:40", EntrySlot::Status, json!({ "text": "運行" })),
+        ];
+        let h = harness(store, None);
+        let path = "/api/tenko-book/vehicle-book?date=2026-12-07";
+        let (status, body) = h.call("GET", path, &user_headers(), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let vehicle = &body["offices"][0]["vehicles"][0];
+        assert_eq!(vehicle["row_key"], "vehicle:40");
+        assert_eq!(
+            vehicle["entries"]["status"]["content"],
+            json!({ "text": "運行" })
+        );
+        let crew = &vehicle["crews"][0];
+        assert_eq!(crew["row_key"], "U1");
+        assert_eq!(
+            crew["entries"]["pre"]["content"],
+            json!({ "time": "07:00" })
+        );
+        assert_eq!(crew["entries"]["mid"], json!([]));
+        // 自動の点呼はそのまま
+        assert_eq!(crew["pre"]["id"], json!(Uuid::from_u128(700)));
     }
 }

@@ -65,6 +65,9 @@ pub struct TenkoRec {
     /// 場所が空のとき、その点呼の端末が今登録されている点呼の営業所 (id, 名前)。営業所名・id の順 (SQL で並べる)。
     /// 場所が入っている記録では空
     pub device_offices: Vec<(Uuid, String)>,
+    /// 後から登録した場所 (migration 235 `tenko_record_locations` の最新の行の営業所名)。
+    /// 登録が無い・最新の行の営業所が NULL (登録をやめた) なら `None`
+    pub registered_location: Option<String>,
 }
 
 /// デジタコの運行 1 件 (dtako_operations と、その営業所の dtako_offices)
@@ -230,8 +233,10 @@ pub struct Tenko {
     pub temperature: Option<f64>,
     pub systolic: Option<i32>,
     pub diastolic: Option<i32>,
-    /// 記録の場所。空 (NULL か空白だけ) なら点呼の端末の営業所で補う ([`localize`])
+    /// 場所。後から登録した場所 → 記録の場所 → (空 (NULL か空白だけ) なら) 点呼の端末の営業所で補う ([`localize`]) の順
     pub location: Option<String>,
+    /// `location` を後から登録した場所にした
+    pub location_registered: bool,
     /// `location` を端末の営業所で補った
     pub location_derived: bool,
     /// 補う候補 (記録の [`TenkoRec::device_offices`])。応答には出さない
@@ -335,7 +340,8 @@ pub(crate) fn tenko(r: &TenkoRec) -> Tenko {
         temperature: r.temperature,
         systolic: r.systolic,
         diastolic: r.diastolic,
-        location: r.location.clone(),
+        location: r.registered_location.clone().or_else(|| r.location.clone()),
+        location_registered: r.registered_location.is_some(),
         location_derived: false,
         device_offices: r.device_offices.clone(),
     };
@@ -345,10 +351,11 @@ pub(crate) fn tenko(r: &TenkoRec) -> Tenko {
 
 impl Tenko {
     /// 場所が空 (NULL か空白だけ) なら端末の営業所で補う: `office` (その行の営業所) と同じものがあればそれ、
-    /// 無ければ営業所名の昇順で最初。候補が無ければ空のまま。場所が入っている記録はそのまま
+    /// 無ければ営業所名の昇順で最初。候補が無ければ空のまま。場所が入っている記録・後から場所を登録した記録はそのまま
     fn fill_location(&mut self, office: Option<Uuid>) {
-        let blank =
-            self.location_derived || self.location.as_deref().is_none_or(|l| l.trim().is_empty());
+        let blank = !self.location_registered
+            && (self.location_derived
+                || self.location.as_deref().is_none_or(|l| l.trim().is_empty()));
         let pick = office
             .and_then(|o| self.device_offices.iter().find(|(id, _)| *id == o))
             .or(self.device_offices.first());
@@ -370,6 +377,44 @@ pub(crate) fn localize(row: &mut Row, office: Uuid) {
     {
         t.fill_location(Some(office));
     }
+}
+
+/// 場所の一括登録の材料 1 件 (その日の点呼の記録)
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocationCandidate {
+    pub tenko_record_id: Uuid,
+    /// 記録の場所
+    pub location: Option<String>,
+    /// tenko_record_locations に行が 1 つでもある (最新が NULL = 登録をやめたものも含む)
+    pub registered: bool,
+    /// 場所が空のとき、その点呼の端末が今登録されている点呼の営業所 ([`TenkoRec::device_offices`] の id)
+    pub device_offices: Vec<Uuid>,
+}
+
+/// 場所の一括登録で何を足すか
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LocationPlan {
+    /// (点呼, 営業所)
+    pub targets: Vec<(Uuid, Uuid)>,
+    /// 補いの候補が複数で飛ばした点呼の数
+    pub skipped_ambiguous: usize,
+}
+
+/// 場所の一括登録: 記録の場所が空 (NULL か空白だけ) で、まだ登録が無く、端末の営業所が 1 つに決まる点呼を、その営業所で登録する。
+/// 候補が複数なら飛ばして数える (候補が無いものは数えない)
+pub fn location_plan(candidates: &[LocationCandidate]) -> LocationPlan {
+    let mut plan = LocationPlan::default();
+    for c in candidates
+        .iter()
+        .filter(|c| !c.registered && c.location.as_deref().is_none_or(|l| l.trim().is_empty()))
+    {
+        match c.device_offices.as_slice() {
+            [office] => plan.targets.push((c.tenko_record_id, *office)),
+            [] => {}
+            _ => plan.skipped_ambiguous += 1,
+        }
+    }
+    plan
 }
 
 /// 出庫の後でも乗務前点呼とみなす幅
@@ -833,6 +878,7 @@ mod tests {
             diastolic: None,
             location: None,
             device_offices: vec![],
+            registered_location: None,
         }
     }
 
@@ -1042,6 +1088,7 @@ mod tests {
                 "systolic": 120,
                 "diastolic": 80,
                 "location": "本社",
+                "location_registered": false,
                 "location_derived": false,
             })
         );
@@ -1258,6 +1305,103 @@ mod tests {
             }
         );
         assert!(book.offices.is_empty() && book.unassigned.is_empty());
+    }
+
+    /// 後から登録した場所は、記録の場所と端末の営業所の補いより優先。最新の登録が NULL なら記録 → 補いに戻る
+    /// (登録の最新は SQL が選び、NULL なら registered_location は None)
+    #[test]
+    fn registered_location_wins() {
+        let base = TenkoRec {
+            location: Some("記録".into()),
+            ..rec(1, "pre_operation", "2026-12-06T21:00:00Z", None)
+        };
+        let t = tenko(&TenkoRec {
+            registered_location: Some("登録".into()),
+            ..base.clone()
+        });
+        assert_eq!(
+            (
+                t.location.as_deref(),
+                t.location_registered,
+                t.location_derived
+            ),
+            (Some("登録"), true, false)
+        );
+        // 場所が空で端末の営業所があっても、登録が勝つ (行の営業所で補い直しても変わらない)
+        let blank = TenkoRec {
+            location: None,
+            registered_location: Some("登録".into()),
+            device_offices: vec![(id(950), "釧路".into())],
+            ..base.clone()
+        };
+        let mut row = make_row(
+            &emp(1, "甲", None, true),
+            &[&blank],
+            &[],
+            vec![],
+            Some(day()),
+        );
+        localize(&mut row, id(950));
+        let pre = row.pre.unwrap();
+        assert_eq!(
+            (
+                pre.location.as_deref(),
+                pre.location_registered,
+                pre.location_derived
+            ),
+            (Some("登録"), true, false)
+        );
+        let v = serde_json::to_value(tenko(&blank)).unwrap();
+        assert_eq!(v["location_registered"], true);
+        // 登録が無い (最新が NULL を含む) → 記録の場所 / 空なら補い
+        let t = tenko(&base);
+        assert_eq!(
+            (t.location.as_deref(), t.location_registered),
+            (Some("記録"), false)
+        );
+        let t = tenko(&TenkoRec {
+            registered_location: None,
+            ..blank
+        });
+        assert_eq!(
+            (
+                t.location.as_deref(),
+                t.location_registered,
+                t.location_derived
+            ),
+            (Some("釧路"), false, true)
+        );
+    }
+
+    #[test]
+    fn location_plan_registers_only_single_device_office() {
+        let c = |n: u128, location: Option<&str>, registered: bool, offices: &[u128]| {
+            LocationCandidate {
+                tenko_record_id: id(n),
+                location: location.map(str::to_owned),
+                registered,
+                device_offices: offices.iter().map(|o| id(*o)).collect(),
+            }
+        };
+        let plan = location_plan(&[
+            c(1, None, false, &[900]),
+            c(2, Some(" "), false, &[901]),
+            // 複数 → 飛ばして数える
+            c(3, None, false, &[900, 901]),
+            // 候補が無い → 数えない
+            c(4, None, false, &[]),
+            // 既に登録がある・記録の場所がある → 対象外
+            c(5, None, true, &[900]),
+            c(6, Some("本社"), false, &[900]),
+            c(7, None, true, &[900, 901]),
+        ]);
+        assert_eq!(
+            plan,
+            LocationPlan {
+                targets: vec![(id(1), id(900)), (id(2), id(901))],
+                skipped_ambiguous: 1,
+            }
+        );
     }
 
     /// 場所が空の点呼は、端末が今登録されている営業所で補う (記録の場所が入っていればそのまま)

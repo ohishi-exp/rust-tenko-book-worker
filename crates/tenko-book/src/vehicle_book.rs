@@ -19,6 +19,9 @@
 //! - 手で借りた点呼 ([`TenkoLink`]、migration 234 `tenko_book_tenko_links`): その日の (運行NO, 乗務員, 乗務前/乗務後) ごとの
 //!   最新の行が効く ([`apply_links`])。点呼があればその欄を置き換え (自動より手が優先)、`pre_link` / `post_link` を付ける。
 //!   点呼が NULL の行は借りるのをやめる (自動のまま)
+//! - 手書き ([`BookEntry`]、migration 236 `tenko_book_entries`): 行ごとの `row_key` (デジタコの行 = 運行NO /
+//!   一番星だけの行 = `ichiban:<vehicle_cd>:<driver_cd>` / 車両の行 = `vehicle:<vehicle_cd>`) で結び、効いている手書きを
+//!   `entries` に付ける ([`apply_entries`])。自動の値は消さずにそのまま返す (画面が手書きを優先して出す)
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -32,6 +35,7 @@ use crate::book::{
     mapping, op_end, op_start, sorted_offices, tenko, to_trip, ByEmployee, DbBook, DtakoOp,
     Ichiban, IchibanStatus, Row, Slot, TenkoRec, Trip, Unassigned, SOURCE_DTAKO_OFFICE,
 };
+use crate::entry::{latest, BookEntry, RowEntries};
 
 /// 運行を拾う幅 (日): 始業が date の この日数前の 00:00 以降の運行だけを見る
 pub const RUNNING_DAYS: u64 = 14;
@@ -73,6 +77,8 @@ pub struct DbVehicleBook {
     pub vehicles: Vec<DtakoVehicle>,
     /// その日 (work_date) の tenko_book_tenko_links (並びは問わない。キーごとの最新は [`apply_links`] が選ぶ)
     pub links: Vec<TenkoLink>,
+    /// その日 (work_date) の tenko_book_entries (並びは問わない。キーごとの最新は [`crate::entry::latest`] が選ぶ)
+    pub entries: Vec<BookEntry>,
 }
 
 /// 手で借りる欄 (tenko_book_tenko_links.kind)
@@ -157,6 +163,10 @@ pub struct CrewRow {
     pub pre_link: Option<LinkInfo>,
     /// post を手で借りた点呼に置き換えたとき
     pub post_link: Option<LinkInfo>,
+    /// 手書きの行の鍵: デジタコの行 = 運行NO / 一番星だけの行 = `ichiban:<vehicle_cd>:<driver_cd>`
+    pub row_key: String,
+    /// この行の手書き ([`apply_entries`])
+    pub entries: RowEntries,
 }
 
 /// 運行の並び: 出庫 (無ければ出発) の早い順。どちらも無ければ最後、同じなら運行NO 順
@@ -199,6 +209,10 @@ pub struct VehicleRow {
     pub operated: bool,
     /// その日にこの車両に掛かる運行 (1 件 = 1 行。出庫の早い順) と、一番星だけの乗務員 (最後)
     pub crews: Vec<CrewRow>,
+    /// 手書きの行の鍵 `vehicle:<vehicle_cd>` (運行の無い車両にも書けるように)
+    pub row_key: String,
+    /// 車両の行の手書き ([`apply_entries`])
+    pub entries: RowEntries,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -360,6 +374,8 @@ pub fn build(date: NaiveDate, db: &DbVehicleBook, ichiban: Option<&Ichiban>) -> 
                     operations: op.map(operation).into_iter().collect(),
                     pre_link: None,
                     post_link: None,
+                    row_key: String::new(),
+                    entries: RowEntries::default(),
                 })
             })
             .collect();
@@ -380,11 +396,14 @@ pub fn build(date: NaiveDate, db: &DbVehicleBook, ichiban: Option<&Ichiban>) -> 
                     vehicle_name: v.vehicle_name.clone(),
                     operated: !crews.is_empty(),
                     crews,
+                    row_key: String::new(),
+                    entries: RowEntries::default(),
                 })
                 .collect(),
         })
         .collect();
     apply_links(&mut offices, &db.links, &db.book.records);
+    apply_entries(&mut offices, &db.entries);
     for o in &mut offices {
         for c in o.vehicles.iter_mut().flat_map(|v| v.crews.iter_mut()) {
             localize(&mut c.row, o.office_id);
@@ -521,6 +540,28 @@ pub fn apply_links(offices: &mut [OfficeVehicles], links: &[TenkoLink], records:
     }
 }
 
+/// 行に `row_key` を付け、その行の効いている手書きを `entries` に付ける (車両の行と、その中の乗務員の行)
+pub fn apply_entries(offices: &mut [OfficeVehicles], entries: &[BookEntry]) {
+    // 同じ運行NO の行 (2 人乗務) は同じ手書きを見るので、取り出さずに写す
+    let rows = latest(entries);
+    let take = |key: &str| rows.get(key).cloned().unwrap_or_default();
+    for v in offices.iter_mut().flat_map(|o| o.vehicles.iter_mut()) {
+        v.row_key = format!("vehicle:{}", v.vehicle_cd);
+        v.entries = take(&v.row_key);
+        for c in &mut v.crews {
+            c.row_key = match c.operations.first() {
+                Some(o) => o.unko_no.clone(),
+                None => format!(
+                    "ichiban:{}:{}",
+                    v.vehicle_cd,
+                    c.row.driver_cd.as_deref().unwrap_or_default()
+                ),
+            };
+            c.entries = take(&c.row_key);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -571,6 +612,7 @@ mod tests {
             diastolic: None,
             location: None,
             device_offices: vec![],
+            registered_location: None,
         }
     }
 
@@ -672,6 +714,7 @@ mod tests {
                 vehicle(505, "8", None),
             ],
             links: vec![],
+            entries: vec![],
         }
     }
 
@@ -847,7 +890,8 @@ mod tests {
         assert_eq!(v["offices"][0]["company_name"], "甲社");
         assert_eq!(
             v["offices"][0]["vehicles"][2],
-            json!({ "vehicle_cd": "7", "vehicle_name": "車7", "operated": false, "crews": [] })
+            json!({ "vehicle_cd": "7", "vehicle_name": "車7", "operated": false, "crews": [],
+                    "row_key": "vehicle:7", "entries": { "mid": [] } })
         );
         assert_eq!(v["offices"][1]["vehicles"], json!([]));
 
@@ -1034,6 +1078,7 @@ mod tests {
             },
             vehicles: vec![vehicle(501, "040", Some("1")), vehicle(503, "7", Some("1"))],
             links: vec![],
+            entries: vec![],
         }
     }
 
@@ -1510,5 +1555,99 @@ mod tests {
         assert_eq!(book.ignored_operation_count, 1);
         assert!(book.offices[0].vehicles.iter().all(|v| !v.operated));
         assert!(book.unassigned.is_empty());
+    }
+
+    /// 手書き: 行ごとの row_key で結ぶ (デジタコの行 = 運行NO / 一番星だけの行 / 車両の行。運行の無い車両にも付く)。
+    /// 自動の値はそのまま
+    #[test]
+    fn entries_attach_by_row_key() {
+        use crate::entry::EntrySlot;
+        let (mut db, ichiban) = link_db(vec![]);
+        db.vehicles.push(vehicle(506, "5", Some("1")));
+        let e = |row: &str, slot, key: &str, c: Option<Value>| BookEntry {
+            row_key: row.into(),
+            slot,
+            entry_key: key.into(),
+            content: c,
+            reason: "電話点呼".into(),
+            changed_by_name: "管理者甲".into(),
+            created_at: at("2026-12-09T01:00:00Z"),
+        };
+        db.entries = vec![
+            e(
+                UNKO_A,
+                EntrySlot::Crew,
+                "",
+                Some(json!({ "name": "佐藤 (代)" })),
+            ),
+            e(
+                UNKO_A,
+                EntrySlot::Mid,
+                "m1",
+                Some(json!({ "time": "08:00" })),
+            ),
+            e(
+                "ichiban:7:109",
+                EntrySlot::Pre,
+                "",
+                Some(json!({ "time": "07:00" })),
+            ),
+            e(
+                "vehicle:5",
+                EntrySlot::Status,
+                "",
+                Some(json!({ "text": "車検" })),
+            ),
+            // 消した手書きは出ない
+            e(UNKO_B, EntrySlot::Post, "", None),
+            // どの行にも当たらない鍵は捨てる
+            e(
+                "vehicle:404",
+                EntrySlot::Status,
+                "",
+                Some(json!({ "text": "x" })),
+            ),
+        ];
+        let book = build(day(), &db, Some(&ichiban));
+        let v = &book.offices[0].vehicles;
+        let keys: Vec<_> = v.iter().map(|v| v.row_key.as_str()).collect();
+        assert_eq!(keys, ["vehicle:040", "vehicle:5", "vehicle:7"]);
+        let a = &v[0].crews[0];
+        assert_eq!(a.row_key, UNKO_A);
+        assert_eq!(
+            a.entries.crew.as_ref().unwrap().content,
+            json!({ "name": "佐藤 (代)" })
+        );
+        assert_eq!(a.entries.mid.len(), 1);
+        // 自動の値は消さない
+        assert_eq!(a.row.name, "佐藤");
+        assert!(a.row.pre.is_some());
+        // 運行の無い車両の行
+        assert!(!v[1].operated && v[1].crews.is_empty());
+        assert_eq!(
+            v[1].entries.status.as_ref().unwrap().content,
+            json!({ "text": "車検" })
+        );
+        let b = &v[2].crews[0];
+        assert_eq!(b.row_key, UNKO_B);
+        assert_eq!(b.entries, RowEntries::default());
+        let kobayashi = &v[2].crews[1];
+        assert_eq!(kobayashi.row_key, "ichiban:7:109");
+        assert_eq!(
+            kobayashi.entries.pre.as_ref().unwrap().content,
+            json!({ "time": "07:00" })
+        );
+        assert_eq!(v[0].entries, RowEntries::default());
+        let json = serde_json::to_value(&book).unwrap();
+        let crew = &json["offices"][0]["vehicles"][0]["crews"][0];
+        assert_eq!(crew["row_key"], UNKO_A);
+        assert_eq!(crew["entries"]["crew"]["changed_by_name"], "管理者甲");
+        assert_eq!(crew["entries"]["mid"][0]["entry_key"], "m1");
+
+        // driver_cd の無い一番星だけの行は起きない (運転手C で結ぶ) が、鍵は空の driver_cd でも作れる
+        let mut offices = book.offices.clone();
+        offices[0].vehicles[2].crews[1].row.driver_cd = None;
+        apply_entries(&mut offices, &[]);
+        assert_eq!(offices[0].vehicles[2].crews[1].row_key, "ichiban:7:");
     }
 }

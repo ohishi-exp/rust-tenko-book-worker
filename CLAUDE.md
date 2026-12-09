@@ -3,9 +3,11 @@
 点呼簿アプリ (ohishi-exp/nuxt-tenko-book#1) の back の Worker。大石運輸倉庫・北海大運だけが使う。
 下敷きは ohishi-exp/rust-leave-worker (型は ippoan/alc-vein-worker と同じ)。
 口は health・me・点呼簿 (`/book`)・車両の点呼簿 (`/vehicle-book`、1 行 = 車両)・営業所の対応表 (`/office-sources`、migration 231 `tenko_office_sources`)・
-点呼を手で借りる (`/tenko-links`、migration 234 `tenko_book_tenko_links`。追記だけ・その日の (運行NO, 乗務員, 欄) ごとの最新が `/vehicle-book` に効く)。
+点呼を手で借りる (`/tenko-links`、migration 234 `tenko_book_tenko_links`。追記だけ・その日の (運行NO, 乗務員, 欄) ごとの最新が `/vehicle-book` に効く)・
+過去の点呼の場所の登録 (`/tenko-locations`・`/tenko-locations/bulk`、migration 235 `tenko_record_locations`。追記だけ・点呼ごとの最新が点呼の `location` に効く)・
+手書き (`/entries`、migration 236 `tenko_book_entries`。追記だけ・(日, row_key, 欄, 鍵) ごとの最新が `/vehicle-book` の `entries` に効く)。
 直下 = Worker (wasm 専用、`src/lib.rs`・`src/db.rs`・一番星の binding `src/bindings.rs`)、`crates/tenko-book/` = 口 (`routes.rs`)・
-認可 (`auth.rs`)・点呼簿の組み立て (`book.rs`・`vehicle_book.rs`、純関数)・一番星の応答の解釈 (`ichiban.rs`)・SQL (`pg.rs`)。
+認可 (`auth.rs`)・点呼簿の組み立て (`book.rs`・`vehicle_book.rs`、純関数)・手書きの検査と組み立て (`entry.rs`、純関数)・一番星の応答の解釈 (`ichiban.rs`)・SQL (`pg.rs`)。
 
 ## コマンド
 ```bash
@@ -15,13 +17,13 @@ cargo clippy --locked --target wasm32-unknown-unknown --release -- -D warnings
 worker-build --release && npx wrangler@4.144.0 deploy --dry-run
 ```
 **Rust のテストはローカルで走らせない (遅いため禁止。CI に任せる)。** CI は `cargo llvm-cov -p tenko-book` で
-lib の本数 (いま 44) を固定し、`coverage_100.toml` の 100% gate を通す。テストを足したら ci.yml の本数も上げる。
+lib の本数 (いま 59) を固定し、`coverage_100.toml` の 100% gate を通す。テストを足したら ci.yml の本数も上げる。
 実 DB のテストを足すときは `scripts/fetch-migrations.sh` (版は `scripts/ALC_MIGRATIONS_REV`) と postgres の service を CI に戻す。
 
 ## 規範
 - 口は `/api/tenko-book/…` だけ。`GET /api/tenko-book/health` だけが**認可の外** (`{"ok":true}`。worker は DB に繋がずに返す)。
   それ以外は `require_tenant_header` (X-Tenant-ID 無し → 401) → `require_auth_user` (X-User-ID/Email/Role が揃わない → 401)。
-  新しい口は認可の内側 (`routes::tenant_router`) に足す。対応表と手で借りる点呼の書き込みは role が admin / manager だけ (それ以外 403)。
+  新しい口は認可の内側 (`routes::tenant_router`) に足す。対応表・手で借りる点呼・場所の登録・手書きの書き込みは role が admin / manager だけ (それ以外 403)。
   読みの運行管理者への絞り込みは別のタスクで足す。
 - 組み立て (`book::build`・`vehicle_book::build`) は DB にも binding にも触らない純関数に保つ。SQL (`pg.rs`) と binding (`src/bindings.rs`) は薄い写し替えだけ。
   口のテストは `pg::Store`・`ichiban::IchibanApi` の偽物を差す (`pg.rs` は実 DB のテストが無いので coverage の登録簿の外)。
