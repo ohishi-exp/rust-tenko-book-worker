@@ -5,6 +5,7 @@
 //! 一番星 Worker は Service Binding `ICHIBAN_DB` (本番だけ。staging には無く、点呼簿は一番星なしで組み立てる)。
 //! 口はすべて `/api/tenko-book/…` (auth-worker の `/alc-proxy` が `/api/…` のまま Service Binding で転送する)。
 //! 定時実行 (`scheduled`、Cron Trigger は本番だけ) は毎朝 7 時 (日本時間) の点呼簿のメール (crates/tenko-book の `morning_mail`)。
+//! 同じメールを口 `POST /api/tenko-book/mail-send` から今すぐ送れる (送り手は同じ `book_mailer` で作って state に差す)。
 //!
 //! **この Worker は JWT を検証せず、auth-worker が付け直した tenant / user ヘッダーを信頼する**
 //! (`alc_core_wasm::require_tenant_header` と、crates/tenko-book の `auth::require_auth_user`)。本番・staging とも
@@ -25,7 +26,7 @@ use axum::body::Body;
 use axum::http::{HeaderValue, Response, StatusCode};
 use tenko_book::book_mail::yesterday_jst;
 use tenko_book::ichiban::IchibanApi;
-use tenko_book::morning_mail;
+use tenko_book::morning_mail::{self, Mailer};
 use tenko_book::pg::{NoStore, PgStore, Store};
 use tenko_book::{app, BookState, LogSink, HEALTH_PATH};
 use tower_service::Service;
@@ -39,8 +40,8 @@ use crate::bindings::IchibanBinding;
 /// 一番星 Worker の Service Binding (本番だけ。staging には置かない — 一番星 Worker に staging は無い)
 const ICHIBAN_DB_BINDING: &str = "ICHIBAN_DB";
 
-/// 毎朝のメールの `send_email` の binding (wrangler.toml の `[[send_email]]`。どの env にも在る) と、差出人の変数。
-/// どちらかが無ければメールは送らない
+/// 点呼簿のメール (毎朝の scheduled と口 `POST /mail-send`) の `send_email` の binding (wrangler.toml の
+/// `[[send_email]]`。どの env にも在る) と、差出人の変数。どちらかが無ければメールは送らない (口は 503)
 const BOOK_EMAIL_BINDING: &str = "BOOK_EMAIL";
 const NOTIFY_EMAIL_FROM_VAR: &str = "NOTIFY_EMAIL_FROM";
 
@@ -93,9 +94,12 @@ async fn fetch(req: HttpRequest, env: Env, _ctx: Context) -> Result<Response<Bod
         .service(ICHIBAN_DB_BINDING)
         .ok()
         .map(|f| Arc::new(IchibanBinding::new(f)) as Arc<dyn IchibanApi>);
+    // メールの送り手 (`POST /mail-send` が使う。無ければその口は 503)。作り方は scheduled と同じ book_mailer
+    let mailer = book_mailer(&env).map(|m| Arc::new(m) as Arc<dyn Mailer>);
     let state = BookState {
         store,
         ichiban,
+        mailer,
         log: log_sink(),
     };
     let mut resp = match app(state).call(req).await {

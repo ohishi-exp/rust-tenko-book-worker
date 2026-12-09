@@ -6,6 +6,8 @@
 //! - 会社ごとに宛先 ([`Store::mail_recipients`]) → 車両の点呼簿の材料 ([`Store::vehicle_book`]) を読み、
 //!   `/vehicle-book` と同じ [`vehicle_book::build`] で組み立てて [`book_mail::compose`] で件名と HTML にする
 //! - 宛先 1 人に 1 通 ([`Mailer`]。worker では Cloudflare の `send_email` の binding)。1 社の失敗で他社を止めない
+//! - 会社 1 つぶんの処理 (宛先 [`recipients`] → 点呼簿を組み立てて送る [`send_book`]) は、口 `POST /mail-send`
+//!   (ログインした人の会社だけへ今すぐ送る。`routes`) も同じものを呼ぶ
 //! - 一番星はその日の 1 回だけ読む (届かなければ一番星なしで組み立てる。`/vehicle-book` と同じ)
 //! - **ログは固定の語と件数だけ** (メールアドレス・氏名・tenant_id を出さない)。送った印は付けない (1 日 1 回の Cron に任せる)
 //!
@@ -14,7 +16,9 @@
 
 use chrono::NaiveDate;
 use futures_util::future::BoxFuture;
+use uuid::Uuid;
 
+use crate::book;
 use crate::book_mail;
 use crate::ichiban::{self, IchibanApi};
 use crate::pg::Store;
@@ -53,6 +57,63 @@ pub struct Outcome {
     pub failed: usize,
 }
 
+/// 宛先を読めなかった・送らない理由 (会社 1 つぶん)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Skip {
+    /// グループ「点呼簿」が無い
+    NoGroup,
+    /// グループは在るが宛先が 0 人
+    NoRecipients,
+    /// DB の読みに失敗した
+    Db,
+}
+
+/// 会社 1 つぶんの宛先 (グループ「点呼簿」のメンバーの email)。0 人・グループ無し・DB の失敗は [`Skip`]
+pub async fn recipients(store: &dyn Store, tenant_id: Uuid) -> Result<Vec<String>, Skip> {
+    match store.mail_recipients(tenant_id).await {
+        Ok(r) if !r.group_exists => Err(Skip::NoGroup),
+        Ok(r) if r.emails.is_empty() => Err(Skip::NoRecipients),
+        Ok(r) => Ok(r.emails),
+        Err(_) => Err(Skip::Db),
+    }
+}
+
+/// 会社 1 つぶんの送信の結果
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Sent {
+    pub sent: usize,
+    /// 送れなかった宛先ごとの段の名前 (宛先は持たない)。件数は `failed.len()`
+    pub failed: Vec<&'static str>,
+}
+
+/// 会社 1 つぶん: date (日本時間) の車両の点呼簿を読み、`/vehicle-book` と同じ組み立てで件名と HTML にして、
+/// 宛先 `to` へ 1 人 1 通ずつ送る。毎朝の [`run`] と口 `POST /mail-send` の両方がこれを呼ぶ。
+/// 点呼簿の読みに失敗したら送らずに `None`。ログは呼び手が出す
+pub async fn send_book(
+    store: &dyn Store,
+    ichiban: Option<&book::Ichiban>,
+    mailer: &dyn Mailer,
+    tenant_id: Uuid,
+    date: NaiveDate,
+    to: Vec<String>,
+) -> Option<Sent> {
+    let db = store.vehicle_book(tenant_id, date).await.ok()?;
+    let (subject, html) = book_mail::compose(&vehicle_book::build(date, &db, ichiban));
+    let mut out = Sent::default();
+    for addr in to {
+        let mail = Mail {
+            to: addr,
+            subject: subject.clone(),
+            html: html.clone(),
+        };
+        match mailer.send(&mail).await {
+            Ok(()) => out.sent += 1,
+            Err(e) => out.failed.push(e.0),
+        }
+    }
+    Some(out)
+}
+
 /// date (日本時間) の点呼簿を、宛先のある会社ごとにグループ「点呼簿」へ 1 人 1 通ずつ送る。
 /// 失敗は固定の語でログに出して次の会社へ進む。最後に件数を 1 行
 pub async fn run(
@@ -80,44 +141,31 @@ pub async fn run(
         data
     };
     for tenant_id in tenants {
-        let to = match store.mail_recipients(tenant_id).await {
-            Ok(r) if !r.group_exists => {
+        let to = match recipients(store, tenant_id).await {
+            Ok(to) => to,
+            Err(Skip::NoGroup) => {
                 log("morning-mail: skipped: no group");
                 continue;
             }
-            Ok(r) if r.emails.is_empty() => {
+            Err(Skip::NoRecipients) => {
                 log("morning-mail: skipped: no recipients");
                 continue;
             }
-            Ok(r) => r.emails,
-            Err(_) => {
+            Err(Skip::Db) => {
                 log("morning-mail: recipients failed: db");
                 continue;
             }
         };
-        let db = match store.vehicle_book(tenant_id, date).await {
-            Ok(db) => db,
-            Err(_) => {
-                log("morning-mail: book failed: db");
-                continue;
-            }
+        let Some(s) = send_book(store, data.as_ref(), mailer, tenant_id, date, to).await else {
+            log("morning-mail: book failed: db");
+            continue;
         };
-        let (subject, html) = book_mail::compose(&vehicle_book::build(date, &db, data.as_ref()));
-        out.tenants += 1;
-        for addr in to {
-            let mail = Mail {
-                to: addr,
-                subject: subject.clone(),
-                html: html.clone(),
-            };
-            match mailer.send(&mail).await {
-                Ok(()) => out.sent += 1,
-                Err(e) => {
-                    out.failed += 1;
-                    log(&format!("morning-mail: send failed: {}", e.0));
-                }
-            }
+        for stage in &s.failed {
+            log(&format!("morning-mail: send failed: {stage}"));
         }
+        out.tenants += 1;
+        out.sent += s.sent;
+        out.failed += s.failed.len();
     }
     log(&format!(
         "morning-mail: tenants={} sent={} failed={}",
@@ -127,17 +175,16 @@ pub async fn run(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::ichiban::tests::{fake, FakeIchiban};
     use crate::pg::{Recipients, StoreError};
     use crate::routes::tests::FakeStore;
     use std::sync::{Arc, Mutex};
-    use uuid::Uuid;
 
     /// 偽物の送り手。送ったものを記録し、宛先に "fail" を含むものは失敗にする
     #[derive(Default)]
-    struct FakeMailer(Mutex<Vec<Mail>>);
+    pub(crate) struct FakeMailer(pub(crate) Mutex<Vec<Mail>>);
 
     impl Mailer for FakeMailer {
         fn send<'a>(&'a self, mail: &'a Mail) -> BoxFuture<'a, Result<(), MailError>> {

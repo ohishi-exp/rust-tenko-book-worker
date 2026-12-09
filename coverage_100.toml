@@ -12,7 +12,7 @@
 [[files]]
 path = "crates/tenko-book/src/auth.rs"
 
-# 口 (health・me・book・vehicle-book・office-sources・tenko-links・tenko-locations・entries・mail-preview と、認可の 401・書き込みの 403・入力の 400)
+# 口 (health・me・book・vehicle-book・office-sources・tenko-links・tenko-locations・entries・mail-preview・mail-send と、認可の 401・書き込みの 403・入力の 400)
 [[files]]
 path = "crates/tenko-book/src/routes.rs"
 
@@ -40,6 +40,6 @@ path = "crates/tenko-book/src/carins.rs"
 [[files]]
 path = "crates/tenko-book/src/book_mail.rs"
 
-# 毎朝のメールの流れ (送る会社の列挙 → 宛先 → 点呼簿 → 1 人 1 通。DB と送り手は偽物を差す)
+# 毎朝のメールの流れ (送る会社の列挙 → 宛先 → 点呼簿 → 1 人 1 通。会社 1 つぶんは /mail-send と共有。DB と送り手は偽物を差す)
 [[files]]
 path = "crates/tenko-book/src/morning_mail.rs"
