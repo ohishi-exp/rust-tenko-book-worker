@@ -28,9 +28,9 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::book::{
-    by_name, dtako_affiliations, dtako_day, ichiban_affiliation, make_row, make_rows, mapping,
-    op_end, op_start, sorted_offices, tenko, to_trip, ByEmployee, DbBook, DtakoOp, Ichiban,
-    IchibanStatus, Row, Slot, TenkoRec, Trip, Unassigned, SOURCE_DTAKO_OFFICE,
+    by_name, dtako_affiliations, dtako_day, ichiban_affiliation, localize, make_row, make_rows,
+    mapping, op_end, op_start, sorted_offices, tenko, to_trip, ByEmployee, DbBook, DtakoOp,
+    Ichiban, IchibanStatus, Row, Slot, TenkoRec, Trip, Unassigned, SOURCE_DTAKO_OFFICE,
 };
 
 /// 運行を拾う幅 (日): 始業が date の この日数前の 00:00 以降の運行だけを見る
@@ -385,6 +385,11 @@ pub fn build(date: NaiveDate, db: &DbVehicleBook, ichiban: Option<&Ichiban>) -> 
         })
         .collect();
     apply_links(&mut offices, &db.links, &db.book.records);
+    for o in &mut offices {
+        for c in o.vehicles.iter_mut().flat_map(|v| v.crews.iter_mut()) {
+            localize(&mut c.row, o.office_id);
+        }
+    }
 
     // 所属未確定: 点呼・デジタコ・一番星のどれかがあって、どの車両にも入らなかった人
     let mut driver_trips: HashMap<Uuid, Vec<Trip>> = HashMap::new();
@@ -565,6 +570,7 @@ mod tests {
             systolic: None,
             diastolic: None,
             location: None,
+            device_offices: vec![],
         }
     }
 
@@ -709,6 +715,35 @@ mod tests {
         assert_eq!(ichiban_vehicle_code("12345"), "12345");
         assert_eq!(ichiban_vehicle_code("000"), "0000");
         assert_eq!(ichiban_vehicle_code(""), "0000");
+    }
+
+    /// 場所が空の点呼は、端末の営業所のうち車両の営業所と同じものがあればそれ、無ければ営業所名の昇順で最初で補う
+    #[test]
+    fn blank_location_prefers_vehicle_office() {
+        let mut db = db();
+        for r in &mut db.book.records {
+            r.device_offices = vec![(id(899), "0共用".into()), (id(900), "A".into())];
+        }
+        let book = build(day(), &db, Some(&ichiban()));
+        let a = &book.offices[0];
+        assert_eq!(a.office_id, id(900));
+        let crew = &a.vehicles[1].crews[0];
+        assert_eq!(crew.row.employee_id, id(1));
+        assert_eq!(crew.row.pre.iter().chain(&crew.row.post).count(), 2);
+        for t in crew.row.pre.iter().chain(&crew.row.post) {
+            assert_eq!(
+                (t.location.as_deref(), t.location_derived),
+                (Some("A"), true)
+            );
+        }
+        // 所属未確定 (車両が無い) → 最初の営業所
+        let u = book
+            .unassigned
+            .iter()
+            .find(|u| u.row.employee_id == id(4))
+            .unwrap();
+        let normal = u.row.normal.as_ref().unwrap();
+        assert_eq!(normal.location.as_deref(), Some("0共用"));
     }
 
     #[test]

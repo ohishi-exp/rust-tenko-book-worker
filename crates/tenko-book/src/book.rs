@@ -62,6 +62,9 @@ pub struct TenkoRec {
     pub systolic: Option<i32>,
     pub diastolic: Option<i32>,
     pub location: Option<String>,
+    /// 場所が空のとき、その点呼の端末が今登録されている点呼の営業所 (id, 名前)。営業所名・id の順 (SQL で並べる)。
+    /// 場所が入っている記録では空
+    pub device_offices: Vec<(Uuid, String)>,
 }
 
 /// デジタコの運行 1 件 (dtako_operations と、その営業所の dtako_offices)
@@ -227,7 +230,13 @@ pub struct Tenko {
     pub temperature: Option<f64>,
     pub systolic: Option<i32>,
     pub diastolic: Option<i32>,
+    /// 記録の場所。空 (NULL か空白だけ) なら点呼の端末の営業所で補う ([`localize`])
     pub location: Option<String>,
+    /// `location` を端末の営業所で補った
+    pub location_derived: bool,
+    /// 補う候補 (記録の [`TenkoRec::device_offices`])。応答には出さない
+    #[serde(skip)]
+    pub device_offices: Vec<(Uuid, String)>,
 }
 
 /// 一番星の運行の様子 1 件
@@ -310,7 +319,7 @@ pub struct Book {
 }
 
 pub(crate) fn tenko(r: &TenkoRec) -> Tenko {
-    Tenko {
+    let mut t = Tenko {
         id: r.id,
         recorded_at: r.recorded_at,
         tenko_method: r.tenko_method.clone(),
@@ -327,6 +336,39 @@ pub(crate) fn tenko(r: &TenkoRec) -> Tenko {
         systolic: r.systolic,
         diastolic: r.diastolic,
         location: r.location.clone(),
+        location_derived: false,
+        device_offices: r.device_offices.clone(),
+    };
+    t.fill_location(None);
+    t
+}
+
+impl Tenko {
+    /// 場所が空 (NULL か空白だけ) なら端末の営業所で補う: `office` (その行の営業所) と同じものがあればそれ、
+    /// 無ければ営業所名の昇順で最初。候補が無ければ空のまま。場所が入っている記録はそのまま
+    fn fill_location(&mut self, office: Option<Uuid>) {
+        let blank =
+            self.location_derived || self.location.as_deref().is_none_or(|l| l.trim().is_empty());
+        let pick = office
+            .and_then(|o| self.device_offices.iter().find(|(id, _)| *id == o))
+            .or(self.device_offices.first());
+        if let Some((_, name)) = pick.filter(|_| blank) {
+            self.location = Some(name.clone());
+            self.location_derived = true;
+        }
+    }
+}
+
+/// 行の点呼の場所を、その行の営業所 (`/book` は乗務員の営業所、`/vehicle-book` は車両の営業所) で補い直す
+pub(crate) fn localize(row: &mut Row, office: Uuid) {
+    for t in row
+        .pre
+        .iter_mut()
+        .chain(&mut row.post)
+        .chain(&mut row.normal)
+        .chain(&mut row.others)
+    {
+        t.fill_location(Some(office));
     }
 }
 
@@ -697,7 +739,11 @@ pub fn build(date: NaiveDate, db: &DbBook, ichiban: Option<&Ichiban>) -> Book {
             _ => Err(Reason::Unmapped),
         };
         match placed {
-            Ok(office) => by_office.entry(office).or_default().push(row),
+            Ok(office) => {
+                let mut row = row;
+                localize(&mut row, office);
+                by_office.entry(office).or_default().push(row)
+            }
             Err(reason) => unassigned.push(Unassigned {
                 row,
                 ichiban_dept,
@@ -786,6 +832,7 @@ mod tests {
             systolic: None,
             diastolic: None,
             location: None,
+            device_offices: vec![],
         }
     }
 
@@ -995,6 +1042,7 @@ mod tests {
                 "systolic": 120,
                 "diastolic": 80,
                 "location": "本社",
+                "location_derived": false,
             })
         );
         // 点検に ng が無ければ ok、記録が無ければ null。自己申告が無ければ 3 つとも null
@@ -1210,6 +1258,67 @@ mod tests {
             }
         );
         assert!(book.offices.is_empty() && book.unassigned.is_empty());
+    }
+
+    /// 場所が空の点呼は、端末が今登録されている営業所で補う (記録の場所が入っていればそのまま)
+    #[test]
+    fn blank_location_falls_back_to_device_office() {
+        let dev = |o: &[(u128, &str)]| -> Vec<(Uuid, String)> {
+            o.iter().map(|(n, s)| (id(*n), (*s).to_owned())).collect()
+        };
+        // 端末が 1 つの営業所に登録 → その営業所名 (空白だけの場所も空とみなす)
+        let one = TenkoRec {
+            location: Some("  ".into()),
+            device_offices: dev(&[(950, "釧路")]),
+            ..rec(1, "pre_operation", "2026-12-06T21:00:00Z", None)
+        };
+        let v = serde_json::to_value(tenko(&one)).unwrap();
+        assert_eq!(v["location"], "釧路");
+        assert_eq!(v["location_derived"], true);
+        assert!(v.get("device_offices").is_none());
+        // 場所が入っていれば補わない
+        let kept = TenkoRec {
+            location: Some("本社".into()),
+            ..one.clone()
+        };
+        let t = tenko(&kept);
+        assert_eq!(
+            (t.location.as_deref(), t.location_derived),
+            (Some("本社"), false)
+        );
+        // 端末が分からない・登録が無い → 空のまま
+        let t = tenko(&rec(1, "pre_operation", "2026-12-06T21:00:00Z", None));
+        assert_eq!((t.location, t.location_derived), (None, false));
+
+        // 端末が複数の営業所 (営業所名の昇順で並ぶ): 行の営業所と同じものがあればそれ、無ければ最初
+        let mut db = db();
+        let shared = dev(&[(899, "0共用"), (901, "B")]);
+        db.records.push(TenkoRec {
+            device_offices: shared.clone(),
+            ..rec(7, "pre_operation", "2026-12-07T00:00:00Z", None)
+        });
+        for r in db.records.iter_mut().filter(|r| r.employee_id == id(5)) {
+            r.device_offices = shared.clone();
+        }
+        let book = build(day(), &db, Some(&ichiban()));
+        let b = &book.offices[1];
+        assert_eq!(b.office_id, id(901));
+        let pre = b.rows[0].pre.as_ref().unwrap();
+        assert_eq!(
+            (pre.location.as_deref(), pre.location_derived),
+            (Some("B"), true)
+        );
+        // 所属未確定 (営業所が無い) → 最初の営業所
+        let u = book
+            .unassigned
+            .iter()
+            .find(|u| u.row.employee_id == id(5))
+            .unwrap();
+        let normal = u.row.normal.as_ref().unwrap();
+        assert_eq!(
+            (normal.location.as_deref(), normal.location_derived),
+            (Some("0共用"), true)
+        );
     }
 
     /// 1 人分の点呼を make_row で選び、(pre, post, normal, others) の時刻で返す。
