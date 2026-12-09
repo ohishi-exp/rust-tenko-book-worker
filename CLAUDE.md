@@ -14,7 +14,7 @@ cargo clippy --locked --target wasm32-unknown-unknown --release -- -D warnings
 worker-build --release && npx wrangler@4.144.0 deploy --dry-run
 ```
 **Rust のテストはローカルで走らせない (遅いため禁止。CI に任せる)。** CI は `cargo llvm-cov -p tenko-book` で
-lib の本数 (いま 29) を固定し、`coverage_100.toml` の 100% gate を通す。テストを足したら ci.yml の本数も上げる。
+lib の本数 (いま 30) を固定し、`coverage_100.toml` の 100% gate を通す。テストを足したら ci.yml の本数も上げる。
 実 DB のテストを足すときは `scripts/fetch-migrations.sh` (版は `scripts/ALC_MIGRATIONS_REV`) と postgres の service を CI に戻す。
 
 ## 規範
