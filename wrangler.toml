@@ -40,6 +40,13 @@ enabled = true
 binding = "TENKO_BOOK_HYPERDRIVE"
 id = "6bdf446634034f989d4e094d5510b162"
 
+# 一番星 Worker (Service Binding 専用・認可なし)。点呼簿の運行の様子 (運転日報明細)・乗務員の部門・部門名の上流 (src/bindings.rs)。
+# 本番だけに置く (一番星 Worker に staging は無い。staging から本番の社員マスタを引かせないため、env.staging には置かない。
+# 無い環境では点呼簿は一番星なしで組み立てる)。ohishi-exp/rust-leave-worker と同じ
+[[services]]
+binding = "ICHIBAN_DB"
+service = "ichibanboshi-ichiban"
+
 # staging: DB は別 Worker alc-staging-db-staging (ippoan/alc-staging-db) の Durable Object StagingDb の中の PGlite
 # (binding STAGING_DB。src/db.rs)。Hyperdrive は通さない。
 [env.staging]

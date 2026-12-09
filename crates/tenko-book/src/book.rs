@@ -1,0 +1,717 @@
+//! 点呼簿の組み立て (純関数。DB にも binding にも触らない)。
+//!
+//! 入力は 3 つ: DB から読んだもの ([`DbBook`] = 点呼の記録・デジタコの運行・社員・営業所・対応表)、
+//! 一番星から読んだもの ([`Ichiban`]。届かなければ `None`)、日付。出力は応答の形 ([`Book`])。
+//!
+//! - 乗務員は 3 つの和 (点呼の記録の employee_id・デジタコの運行の driver_id・一番星の運転手C を employees.driver_cd に結んだもの)。
+//!   社員 1 人 1 行
+//! - 所属は一番星 (社員C → 部門C) とデジタコ (その日の運行の営業所) の 2 つを対応表で点呼の営業所に変換し、
+//!   **両方そろって・両方とも対応表にあって・同じ営業所**のときだけその営業所の行にする。それ以外はすべて所属未確定
+//!   (理由は [`Reason`]。複数当たるなら mismatch → ichiban_missing → dtako_missing → unmapped の順で先のもの)
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
+use serde::Serialize;
+use uuid::Uuid;
+
+/// 対応表の source: 一番星の部門C
+pub const SOURCE_ICHIBAN_DEPT: &str = "ichiban_dept";
+/// 対応表の source: dtako_offices.office_cd
+pub const SOURCE_DTAKO_OFFICE: &str = "dtako_office";
+
+/// 点呼の種別 (tenko_records.tenko_type)
+const TYPE_PRE: &str = "pre_operation";
+const TYPE_POST: &str = "post_operation";
+const TYPE_NORMAL: &str = "normal";
+
+/// 対応表の source として受け付ける値か
+pub fn is_source(s: &str) -> bool {
+    s == SOURCE_ICHIBAN_DEPT || s == SOURCE_DTAKO_OFFICE
+}
+
+/// JST のその日の範囲 (UTC、半開区間)。前日 15:00Z 〜 当日 15:00Z
+pub fn jst_day_range(date: NaiveDate) -> (DateTime<Utc>, DateTime<Utc>) {
+    let end = date.and_time(NaiveTime::MIN).and_utc() + Duration::hours(15);
+    (end - Duration::days(1), end)
+}
+
+/// 点呼の記録 1 件 (tenko_records。manager_name は SQL で 責任者名 → 判定者 の順に寄せたもの)
+#[derive(Debug, Clone, PartialEq)]
+pub struct TenkoRec {
+    pub employee_id: Uuid,
+    pub tenko_type: String,
+    pub recorded_at: DateTime<Utc>,
+    pub tenko_method: String,
+    pub alcohol_result: Option<String>,
+    pub alcohol_value: Option<f64>,
+    pub manager_name: Option<String>,
+}
+
+/// デジタコの運行 1 件 (dtako_operations と、その営業所の dtako_offices)
+#[derive(Debug, Clone, PartialEq)]
+pub struct DtakoOp {
+    pub driver_id: Uuid,
+    pub office_cd: Option<String>,
+    pub office_name: Option<String>,
+    pub departure_at: Option<DateTime<Utc>>,
+    pub return_at: Option<DateTime<Utc>>,
+    pub garage_out_at: Option<DateTime<Utc>>,
+    pub garage_in_at: Option<DateTime<Utc>>,
+}
+
+/// 社員 (employees)。`active` = 削除されていない
+#[derive(Debug, Clone, PartialEq)]
+pub struct Employee {
+    pub id: Uuid,
+    pub name: String,
+    pub driver_cd: Option<String>,
+    pub active: bool,
+}
+
+/// 点呼の営業所 (tenko_offices)
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Office {
+    pub id: Uuid,
+    pub name: String,
+}
+
+/// 対応表の 1 行 (tenko_office_sources)
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Source {
+    pub source: String,
+    pub code: String,
+    pub office_id: Uuid,
+}
+
+/// DB から読んだ、点呼簿の材料
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DbBook {
+    pub records: Vec<TenkoRec>,
+    pub operations: Vec<DtakoOp>,
+    pub employees: Vec<Employee>,
+    /// name 順
+    pub offices: Vec<Office>,
+    pub sources: Vec<Source>,
+}
+
+/// 一番星の運転日報明細の 1 行 (運行の様子)
+#[derive(Debug, Clone, PartialEq)]
+pub struct IchibanTrip {
+    pub driver_code: String,
+    pub customer_name: String,
+    pub origin: String,
+    pub dest: String,
+}
+
+/// 一番星から読んだもの (3 本とも届いたときだけ在る)
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Ichiban {
+    pub trips: Vec<IchibanTrip>,
+    /// 社員C → 部門C (部門C が空の社員は入れない)
+    pub employee_depts: HashMap<String, String>,
+    /// 部門C → 部門名
+    pub dept_names: HashMap<String, String>,
+    /// 運転日報明細が上限の件数ちょうどで返った (取りこぼしがありうる)
+    pub truncated: bool,
+}
+
+/// 点呼 1 件の中身
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Tenko {
+    pub recorded_at: DateTime<Utc>,
+    pub tenko_method: String,
+    pub alcohol_result: Option<String>,
+    pub alcohol_value: Option<f64>,
+    pub manager_name: Option<String>,
+}
+
+/// 一番星の運行の様子 1 件
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Trip {
+    pub customer_name: String,
+    pub origin: String,
+    pub dest: String,
+}
+
+/// 点呼簿の 1 行 (乗務員 1 人)
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Row {
+    pub employee_id: Uuid,
+    pub name: String,
+    pub driver_cd: Option<String>,
+    pub pre: Option<Tenko>,
+    pub post: Option<Tenko>,
+    pub normal: Option<Tenko>,
+    pub garage_out_at: Option<DateTime<Utc>>,
+    pub garage_in_at: Option<DateTime<Utc>>,
+    pub trips: Vec<Trip>,
+}
+
+/// 所属 (一番星の部門・デジタコの営業所) のコードと名前
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Affiliation {
+    pub code: String,
+    pub name: String,
+}
+
+/// 所属未確定の理由
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reason {
+    /// 両方あって営業所が違う (デジタコの運行が複数の営業所にまたがる場合も)
+    Mismatch,
+    /// 一番星の所属が無い
+    IchibanMissing,
+    /// デジタコの所属が無い
+    DtakoMissing,
+    /// 所属はあるが対応表に無い
+    Unmapped,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct OfficeBook {
+    pub office_id: Uuid,
+    pub office_name: String,
+    pub rows: Vec<Row>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Unassigned {
+    pub row: Row,
+    pub ichiban_dept: Option<Affiliation>,
+    pub dtako_office: Option<Affiliation>,
+    pub reason: Reason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct IchibanStatus {
+    pub ok: bool,
+    pub truncated: bool,
+}
+
+/// `GET /api/tenko-book/book` の応答
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Book {
+    pub date: NaiveDate,
+    pub offices: Vec<OfficeBook>,
+    pub unassigned: Vec<Unassigned>,
+    pub ichiban: IchibanStatus,
+}
+
+fn tenko(r: &TenkoRec) -> Tenko {
+    Tenko {
+        recorded_at: r.recorded_at,
+        tenko_method: r.tenko_method.clone(),
+        alcohol_result: r.alcohol_result.clone(),
+        alcohol_value: r.alcohol_value,
+        manager_name: r.manager_name.clone(),
+    }
+}
+
+/// 種別ごとの最新 1 件 (recorded_at が同じなら先に来たもの)
+fn latest(records: &[&TenkoRec], tenko_type: &str) -> Option<Tenko> {
+    records
+        .iter()
+        .filter(|r| r.tenko_type == tenko_type)
+        .fold(None::<&TenkoRec>, |best, r| match best {
+            Some(b) if b.recorded_at >= r.recorded_at => Some(b),
+            _ => Some(r),
+        })
+        .map(tenko)
+}
+
+/// 点呼簿を組み立てる
+pub fn build(date: NaiveDate, db: &DbBook, ichiban: Option<&Ichiban>) -> Book {
+    let employees: HashMap<Uuid, &Employee> = db.employees.iter().map(|e| (e.id, e)).collect();
+    // driver_cd → 社員。削除されていない社員を先に (同じ driver_cd が複数なら入力の順で先のもの)
+    let mut by_driver_cd: HashMap<&str, &Employee> = HashMap::new();
+    for active in [true, false] {
+        for e in db.employees.iter().filter(|e| e.active == active) {
+            if let Some(cd) = e
+                .driver_cd
+                .as_deref()
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+            {
+                by_driver_cd.entry(cd).or_insert(e);
+            }
+        }
+    }
+
+    // 乗務員 (3 つの和) と、それぞれの材料
+    let mut members: BTreeSet<Uuid> = BTreeSet::new();
+    let mut records: HashMap<Uuid, Vec<&TenkoRec>> = HashMap::new();
+    for r in db
+        .records
+        .iter()
+        .filter(|r| employees.contains_key(&r.employee_id))
+    {
+        members.insert(r.employee_id);
+        records.entry(r.employee_id).or_default().push(r);
+    }
+    let mut ops: HashMap<Uuid, Vec<&DtakoOp>> = HashMap::new();
+    for o in db
+        .operations
+        .iter()
+        .filter(|o| employees.contains_key(&o.driver_id))
+    {
+        members.insert(o.driver_id);
+        ops.entry(o.driver_id).or_default().push(o);
+    }
+    let mut trips: HashMap<Uuid, Vec<Trip>> = HashMap::new();
+    for t in ichiban.map(|i| i.trips.as_slice()).unwrap_or_default() {
+        // employees に居ない driver_code は捨てる
+        if let Some(e) = by_driver_cd.get(t.driver_code.trim()) {
+            members.insert(e.id);
+            trips.entry(e.id).or_default().push(Trip {
+                customer_name: t.customer_name.clone(),
+                origin: t.origin.clone(),
+                dest: t.dest.clone(),
+            });
+        }
+    }
+
+    let mapping: HashMap<(&str, &str), Uuid> = db
+        .sources
+        .iter()
+        .map(|s| ((s.source.as_str(), s.code.as_str()), s.office_id))
+        .collect();
+    let mut by_office: HashMap<Uuid, Vec<Row>> = HashMap::new();
+    let mut unassigned: Vec<Unassigned> = Vec::new();
+
+    for id in members {
+        let e = employees[&id];
+        let recs = records.remove(&id).unwrap_or_default();
+        let my_ops = ops.remove(&id).unwrap_or_default();
+        let row = Row {
+            employee_id: id,
+            name: e.name.clone(),
+            driver_cd: e.driver_cd.clone(),
+            pre: latest(&recs, TYPE_PRE),
+            post: latest(&recs, TYPE_POST),
+            normal: latest(&recs, TYPE_NORMAL),
+            garage_out_at: my_ops
+                .iter()
+                .filter_map(|o| o.garage_out_at.or(o.departure_at))
+                .min(),
+            garage_in_at: my_ops
+                .iter()
+                .filter_map(|o| o.garage_in_at.or(o.return_at))
+                .max(),
+            trips: trips.remove(&id).unwrap_or_default(),
+        };
+
+        // 一番星の所属 (driver_cd → 部門C)
+        let ichiban_dept = ichiban.and_then(|i| {
+            let cd = e.driver_cd.as_deref()?.trim();
+            let code = i.employee_depts.get(cd)?;
+            Some(Affiliation {
+                code: code.clone(),
+                name: i.dept_names.get(code).cloned().unwrap_or_default(),
+            })
+        });
+        // デジタコの所属 (その日の運行の営業所。コード順)
+        let dtako: BTreeMap<&str, &str> = my_ops
+            .iter()
+            .filter_map(|o| {
+                let cd = o.office_cd.as_deref()?;
+                Some((cd, o.office_name.as_deref().unwrap_or_default()))
+            })
+            .collect();
+        let dtako_office = dtako.iter().next().map(|(code, name)| Affiliation {
+            code: (*code).to_owned(),
+            name: (*name).to_owned(),
+        });
+
+        let ichiban_to = ichiban_dept
+            .as_ref()
+            .and_then(|a| mapping.get(&(SOURCE_ICHIBAN_DEPT, a.code.as_str())));
+        let dtako_to = dtako_office
+            .as_ref()
+            .and_then(|a| mapping.get(&(SOURCE_DTAKO_OFFICE, a.code.as_str())));
+        // 複数当たるなら mismatch → ichiban_missing → dtako_missing → unmapped の順で先のもの
+        let placed: Result<Uuid, Reason> = match (ichiban_to, dtako_to) {
+            // デジタコの運行が複数の営業所にまたがる
+            _ if dtako.len() > 1 => Err(Reason::Mismatch),
+            (Some(a), Some(b)) if a == b => Ok(*a),
+            (Some(_), Some(_)) => Err(Reason::Mismatch),
+            _ if ichiban_dept.is_none() => Err(Reason::IchibanMissing),
+            _ if dtako_office.is_none() => Err(Reason::DtakoMissing),
+            _ => Err(Reason::Unmapped),
+        };
+        match placed {
+            Ok(office) => by_office.entry(office).or_default().push(row),
+            Err(reason) => unassigned.push(Unassigned {
+                row,
+                ichiban_dept,
+                dtako_office,
+                reason,
+            }),
+        }
+    }
+
+    let by_name = |a: &Row, b: &Row| a.name.cmp(&b.name).then(a.employee_id.cmp(&b.employee_id));
+    let offices = db
+        .offices
+        .iter()
+        .map(|o| {
+            let mut rows = by_office.remove(&o.id).unwrap_or_default();
+            rows.sort_by(by_name);
+            OfficeBook {
+                office_id: o.id,
+                office_name: o.name.clone(),
+                rows,
+            }
+        })
+        .collect();
+    unassigned.sort_by(|a, b| by_name(&a.row, &b.row));
+
+    Book {
+        date,
+        offices,
+        unassigned,
+        ichiban: IchibanStatus {
+            ok: ichiban.is_some(),
+            truncated: ichiban.is_some_and(|i| i.truncated),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    fn id(n: u128) -> Uuid {
+        Uuid::from_u128(n)
+    }
+
+    fn at(s: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+
+    fn day() -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 12, 7).unwrap()
+    }
+
+    fn emp(n: u128, name: &str, cd: Option<&str>, active: bool) -> Employee {
+        Employee {
+            id: id(n),
+            name: name.into(),
+            driver_cd: cd.map(Into::into),
+            active,
+        }
+    }
+
+    fn rec(n: u128, ty: &str, t: &str, manager: Option<&str>) -> TenkoRec {
+        TenkoRec {
+            employee_id: id(n),
+            tenko_type: ty.into(),
+            recorded_at: at(t),
+            tenko_method: "対面点呼".into(),
+            alcohol_result: Some("pass".into()),
+            alcohol_value: Some(0.0),
+            manager_name: manager.map(Into::into),
+        }
+    }
+
+    fn op(n: u128, office: Option<(&str, Option<&str>)>, times: [Option<&str>; 4]) -> DtakoOp {
+        let t = |i: usize| times[i].map(at);
+        DtakoOp {
+            driver_id: id(n),
+            office_cd: office.map(|o| o.0.into()),
+            office_name: office.and_then(|o| o.1.map(Into::into)),
+            departure_at: t(0),
+            return_at: t(1),
+            garage_out_at: t(2),
+            garage_in_at: t(3),
+        }
+    }
+
+    fn src(source: &str, code: &str, office: u128) -> Source {
+        Source {
+            source: source.into(),
+            code: code.into(),
+            office_id: id(office),
+        }
+    }
+
+    fn trip(cd: &str, customer: &str) -> IchibanTrip {
+        IchibanTrip {
+            driver_code: cd.into(),
+            customer_name: customer.into(),
+            origin: "釧路".into(),
+            dest: "帯広".into(),
+        }
+    }
+
+    /// 営業所 A (900)・B (901)・C (902、行なし)。対応表: 部門 10→A, 20→B / デジタコ 1→A, 2→B (3 は対応表に無い、部門 30 も無い)
+    fn db() -> DbBook {
+        DbBook {
+            records: vec![
+                // 1: 乗務前が 2 件 (新しい方が残る。順が逆でも)・乗務後 1 件
+                rec(1, "pre_operation", "2026-12-06T21:00:00Z", Some("管理者甲")),
+                rec(1, "pre_operation", "2026-12-06T22:00:00Z", None),
+                rec(1, "pre_operation", "2026-12-06T20:00:00Z", None),
+                rec(
+                    1,
+                    "post_operation",
+                    "2026-12-07T09:00:00Z",
+                    Some("管理者乙"),
+                ),
+                // 5: 区別なしの点呼だけ (一番星・デジタコなし → ichiban_missing)
+                rec(5, "normal", "2026-12-07T01:00:00Z", None),
+                // employees に居ない人の記録は捨てる
+                rec(99, "pre_operation", "2026-12-07T01:00:00Z", None),
+            ],
+            operations: vec![
+                // 1: 営業所 1 の運行が 2 件 (出庫は最も早い、帰庫は最も遅い。garage が無ければ departure / return)
+                op(
+                    1,
+                    Some(("1", Some("本社"))),
+                    [
+                        Some("2026-12-06T22:30:00Z"),
+                        Some("2026-12-07T08:00:00Z"),
+                        None,
+                        None,
+                    ],
+                ),
+                op(
+                    1,
+                    Some(("1", Some("本社"))),
+                    [
+                        Some("2026-12-06T23:00:00Z"),
+                        Some("2026-12-07T05:00:00Z"),
+                        Some("2026-12-06T23:10:00Z"),
+                        Some("2026-12-07T10:00:00Z"),
+                    ],
+                ),
+                // 2: デジタコ 2 (B)、一番星は部門 10 (A) → mismatch
+                op(2, Some(("2", Some("支店"))), [None; 4]),
+                // 3: デジタコの営業所が 2 つ (どちらも A) → mismatch (コード順で先の 1 を出す)
+                op(3, Some(("1", Some("本社"))), [None; 4]),
+                op(3, Some(("4", None)), [None; 4]),
+                // 4: 運行はあるが営業所が無い → dtako_missing
+                op(4, None, [None; 4]),
+                // 6: デジタコ 3 (対応表に無い)、一番星は部門 10 → unmapped
+                op(6, Some(("3", Some("出張所"))), [None; 4]),
+                // 7: デジタコ 2 (B)、一番星は部門 20 (B) → B
+                op(7, Some(("2", Some("支店"))), [None; 4]),
+                // employees に居ない運転者の運行は捨てる
+                op(98, Some(("1", None)), [None; 4]),
+            ],
+            employees: vec![
+                emp(1, "佐藤", Some("101"), true),
+                emp(2, "鈴木", Some("102"), true),
+                emp(3, "高橋", Some("103"), true),
+                emp(4, "田中", Some("104"), true),
+                emp(5, "伊藤", None, true),
+                emp(6, "渡辺", Some("106"), true),
+                emp(7, "山本", Some("107"), true),
+                // 同じ driver_cd の削除済みの社員 (削除されていない 8 が先)
+                emp(9, "削除済み", Some("108"), false),
+                emp(8, "中村", Some("108"), true),
+            ],
+            offices: vec![
+                Office {
+                    id: id(900),
+                    name: "A".into(),
+                },
+                Office {
+                    id: id(901),
+                    name: "B".into(),
+                },
+                Office {
+                    id: id(902),
+                    name: "C".into(),
+                },
+            ],
+            sources: vec![
+                src(SOURCE_ICHIBAN_DEPT, "10", 900),
+                src(SOURCE_ICHIBAN_DEPT, "20", 901),
+                src(SOURCE_DTAKO_OFFICE, "1", 900),
+                src(SOURCE_DTAKO_OFFICE, "2", 901),
+                src(SOURCE_DTAKO_OFFICE, "4", 900),
+            ],
+        }
+    }
+
+    fn ichiban() -> Ichiban {
+        Ichiban {
+            trips: vec![
+                trip("101", "得意先甲"),
+                trip(" 101 ", "得意先乙"),
+                // 8 だけ (一番星だけ。デジタコなし → dtako_missing)。削除済みの 9 ではなく 8 に結ぶ
+                trip("108", "得意先丙"),
+                // employees に居ない driver_code は捨てる
+                trip("555", "得意先丁"),
+            ],
+            employee_depts: [
+                ("101", "10"),
+                ("102", "10"),
+                ("103", "10"),
+                ("104", "10"),
+                ("106", "10"),
+                ("107", "20"),
+                ("108", "30"),
+            ]
+            .into_iter()
+            .map(|(a, b)| (a.to_owned(), b.to_owned()))
+            .collect(),
+            dept_names: [("10", "第一部"), ("20", "第二部")]
+                .into_iter()
+                .map(|(a, b)| (a.to_owned(), b.to_owned()))
+                .collect(),
+            truncated: false,
+        }
+    }
+
+    #[test]
+    fn day_range_and_sources() {
+        let (from, to) = jst_day_range(day());
+        assert_eq!(from, at("2026-12-06T15:00:00Z"));
+        assert_eq!(to, at("2026-12-07T15:00:00Z"));
+        assert!(is_source("ichiban_dept") && is_source("dtako_office"));
+        assert!(!is_source("other") && !is_source(""));
+    }
+
+    #[test]
+    fn builds_offices_and_unassigned() {
+        let book = build(day(), &db(), Some(&ichiban()));
+        let v = serde_json::to_value(&book).unwrap();
+        assert_eq!(v["date"], "2026-12-07");
+        assert_eq!(v["ichiban"], json!({ "ok": true, "truncated": false }));
+
+        // 営業所は name 順。行の無い C も空の rows で
+        let names: Vec<_> = book
+            .offices
+            .iter()
+            .map(|o| o.office_name.as_str())
+            .collect();
+        assert_eq!(names, ["A", "B", "C"]);
+        assert!(book.offices[2].rows.is_empty());
+
+        // A: 佐藤 (1)。点呼は種別ごとの最新、出庫は最も早い・帰庫は最も遅い、運行の様子は 2 件
+        let a = &book.offices[0].rows;
+        assert_eq!(a.len(), 1);
+        let row = serde_json::to_value(&a[0]).unwrap();
+        assert_eq!(row["name"], "佐藤");
+        assert_eq!(row["driver_cd"], "101");
+        assert_eq!(row["pre"]["recorded_at"], "2026-12-06T22:00:00Z");
+        assert_eq!(row["pre"]["manager_name"], Value::Null);
+        assert_eq!(row["post"]["manager_name"], "管理者乙");
+        assert_eq!(row["post"]["tenko_method"], "対面点呼");
+        assert_eq!(row["post"]["alcohol_result"], "pass");
+        assert_eq!(row["post"]["alcohol_value"], 0.0);
+        assert_eq!(row["normal"], Value::Null);
+        assert_eq!(row["garage_out_at"], "2026-12-06T22:30:00Z");
+        assert_eq!(row["garage_in_at"], "2026-12-07T10:00:00Z");
+        assert_eq!(
+            row["trips"],
+            json!([
+                { "customer_name": "得意先甲", "origin": "釧路", "dest": "帯広" },
+                { "customer_name": "得意先乙", "origin": "釧路", "dest": "帯広" },
+            ])
+        );
+
+        // B: 山本 (7)
+        assert_eq!(book.offices[1].rows.len(), 1);
+        assert_eq!(book.offices[1].rows[0].name, "山本");
+
+        // 所属未確定は name 順 (Unicode の順)
+        let un: Vec<_> = book
+            .unassigned
+            .iter()
+            .map(|u| {
+                (
+                    u.row.name.as_str(),
+                    serde_json::to_value(u.reason).unwrap(),
+                    u.ichiban_dept
+                        .as_ref()
+                        .map(|a| (a.code.as_str(), a.name.as_str())),
+                    u.dtako_office
+                        .as_ref()
+                        .map(|a| (a.code.as_str(), a.name.as_str())),
+                )
+            })
+            .collect();
+        assert_eq!(
+            un,
+            vec![
+                ("中村", json!("dtako_missing"), Some(("30", "")), None),
+                ("伊藤", json!("ichiban_missing"), None, None),
+                (
+                    "渡辺",
+                    json!("unmapped"),
+                    Some(("10", "第一部")),
+                    Some(("3", "出張所"))
+                ),
+                ("田中", json!("dtako_missing"), Some(("10", "第一部")), None),
+                (
+                    "鈴木",
+                    json!("mismatch"),
+                    Some(("10", "第一部")),
+                    Some(("2", "支店"))
+                ),
+                (
+                    "高橋",
+                    json!("mismatch"),
+                    Some(("10", "第一部")),
+                    Some(("1", "本社"))
+                ),
+            ]
+        );
+        // 中村の運行の様子は一番星から
+        assert_eq!(book.unassigned[0].row.trips.len(), 1);
+        assert_eq!(book.unassigned[0].row.employee_id, id(8));
+        // 伊藤は区別なしの点呼だけ
+        assert!(book.unassigned[1].row.normal.is_some());
+    }
+
+    #[test]
+    fn without_ichiban_everyone_is_unassigned() {
+        let book = build(day(), &db(), None);
+        assert_eq!(
+            book.ichiban,
+            IchibanStatus {
+                ok: false,
+                truncated: false
+            }
+        );
+        assert!(book.offices.iter().all(|o| o.rows.is_empty()));
+        // 一番星にしか居ない 中村 は出ない。残りは全員 一番星の所属が無い
+        assert_eq!(book.unassigned.len(), 7);
+        assert!(book
+            .unassigned
+            .iter()
+            .all(|u| u.ichiban_dept.is_none() && u.row.trips.is_empty()));
+        // デジタコが複数の営業所にまたがる高橋だけは mismatch が先
+        let reasons: Vec<_> = book.unassigned.iter().map(|u| u.reason).collect();
+        assert_eq!(
+            reasons.iter().filter(|r| **r == Reason::Mismatch).count(),
+            1
+        );
+        assert_eq!(
+            reasons
+                .iter()
+                .filter(|r| **r == Reason::IchibanMissing)
+                .count(),
+            6
+        );
+
+        let truncated = Ichiban {
+            truncated: true,
+            ..Ichiban::default()
+        };
+        let book = build(day(), &DbBook::default(), Some(&truncated));
+        assert_eq!(
+            book.ichiban,
+            IchibanStatus {
+                ok: true,
+                truncated: true
+            }
+        );
+        assert!(book.offices.is_empty() && book.unassigned.is_empty());
+    }
+}

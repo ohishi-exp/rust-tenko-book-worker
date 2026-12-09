@@ -1,0 +1,308 @@
+//! DB の読み書きの抽象 ([`Store`]) と、postgres での実装 ([`PgStore`])。
+//!
+//! SQL を流すのはこの 1 か所だけ。すべて `PgClient::tenant_tx` (transaction 単位の RLS) の中で、型付きの名前なしの文
+//! (`query_typed` 系・`execute_typed`) だけを使う (Hyperdrive 経由では名前付き prepared statement で接続が切れる)。
+//! RLS に加えて、どの文も `tenant_id = <ヘッダーの tenant>` を WHERE / VALUES に明示する
+//! (dtako_offices・dtako_operations は FORCE RLS が無いので、これが絞り込みの担保になる)。
+//!
+//! [`PgStore`] は薄い写し替えだけ (組み立ては `book::build`)。実 DB のテストは持たない (CI の coverage の対象外。
+//! 口のテストは [`Store`] の偽物を差す)。
+
+use alc_worker_db::{PgClient, TxOutput};
+use chrono::NaiveDate;
+use futures_util::future::BoxFuture;
+use futures_util::lock::Mutex;
+use tokio_postgres::types::Type;
+use uuid::Uuid;
+
+use crate::book::{jst_day_range, DbBook, DtakoOp, Employee, Office, Source, TenkoRec};
+
+/// DB の失敗。中身は持たない (応答・ログに生のエラー文を出さない)
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StoreError;
+
+/// 対応表の登録画面の材料 (一番星の部門は別に一番星から読む)
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SourcesData {
+    /// name 順
+    pub offices: Vec<Office>,
+    /// dtako_offices の (office_cd, office_name)。office_cd 順
+    pub dtako_offices: Vec<(String, String)>,
+    pub sources: Vec<Source>,
+}
+
+/// 口が使う DB の読み書き
+pub trait Store: Send + Sync {
+    /// その日 (JST) の点呼簿の材料
+    fn book(&self, tenant_id: Uuid, date: NaiveDate) -> BoxFuture<'_, Result<DbBook, StoreError>>;
+    fn sources(&self, tenant_id: Uuid) -> BoxFuture<'_, Result<SourcesData, StoreError>>;
+    /// 対応表の upsert。`office_id` がテナントの営業所でなければ `Ok(false)` (何も書かない)
+    fn put_source(&self, tenant_id: Uuid, s: Source) -> BoxFuture<'_, Result<bool, StoreError>>;
+    /// 対応表の 1 行を消す (無くても `Ok`)
+    fn delete_source(
+        &self,
+        tenant_id: Uuid,
+        source: String,
+        code: String,
+    ) -> BoxFuture<'_, Result<(), StoreError>>;
+}
+
+pub mod sql {
+    /// 点呼の記録 ($1 tenant_id / $2 以上 / $3 未満)。点呼者は 責任者名 → 判定者 (記録に紐づく判定の表の最新の行。
+    /// 無ければセッションの判定者) の順 (alc-tenko-worker の records.rs の LATERAL と同じ取り方)
+    pub const RECORDS: &str = "SELECT r.employee_id, r.tenko_type, r.recorded_at, r.tenko_method, \
+         r.alcohol_result, r.alcohol_value, \
+         COALESCE(NULLIF(btrim(r.responsible_manager_name), ''), \
+             CASE WHEN j.id IS NULL THEN e.name ELSE j.judged_by_name END) \
+         FROM alc_api.tenko_records r \
+         LEFT JOIN alc_api.tenko_sessions s ON s.id = r.session_id AND s.tenant_id = r.tenant_id \
+         LEFT JOIN alc_api.employees e ON e.id = s.manager_judgment_by AND e.tenant_id = r.tenant_id \
+         LEFT JOIN LATERAL (SELECT jj.id, jj.judged_by_name FROM alc_api.tenko_record_judgments jj \
+             WHERE jj.tenant_id = r.tenant_id AND jj.record_id = r.id \
+             ORDER BY jj.created_at DESC, jj.id DESC LIMIT 1) j ON true \
+         WHERE r.tenant_id = $1 AND r.recorded_at >= $2 AND r.recorded_at < $3 \
+         ORDER BY r.recorded_at, r.id";
+
+    /// その日のデジタコの運行 ($1 tenant_id / $2 日付)。営業所は dtako_offices.office_cd に引き直す
+    pub const OPERATIONS: &str = "SELECT o.driver_id, d.office_cd, d.office_name, \
+         o.departure_at, o.return_at, o.garage_out_at, o.garage_in_at \
+         FROM alc_api.dtako_operations o \
+         LEFT JOIN alc_api.dtako_offices d ON d.id = o.office_id AND d.tenant_id = o.tenant_id \
+         WHERE o.tenant_id = $1 AND COALESCE(o.operation_date, o.reading_date) = $2 \
+         AND o.driver_id IS NOT NULL \
+         ORDER BY o.driver_id, o.unko_no, o.crew_role";
+
+    /// テナントの社員 (削除されたものも。driver_cd の突き合わせでは削除されていない方を先に使う)
+    pub const EMPLOYEES: &str = "SELECT id, name, driver_cd, deleted_at IS NULL \
+         FROM alc_api.employees WHERE tenant_id = $1 ORDER BY (deleted_at IS NULL) DESC, id";
+
+    pub const OFFICES: &str =
+        "SELECT id, name FROM alc_api.tenko_offices WHERE tenant_id = $1 ORDER BY name, id";
+
+    pub const SOURCES: &str = "SELECT source, code, office_id FROM alc_api.tenko_office_sources \
+         WHERE tenant_id = $1 ORDER BY source, code";
+
+    pub const DTAKO_OFFICES: &str = "SELECT office_cd, office_name FROM alc_api.dtako_offices \
+         WHERE tenant_id = $1 ORDER BY office_cd";
+
+    /// 対応表の upsert ($1 tenant_id / $2 source / $3 code / $4 office_id)。営業所がテナントに無ければ 0 行
+    pub const SOURCE_UPSERT: &str = "INSERT INTO alc_api.tenko_office_sources \
+         (tenant_id, source, code, office_id) \
+         SELECT $1, $2, $3, $4 WHERE EXISTS \
+         (SELECT 1 FROM alc_api.tenko_offices WHERE tenant_id = $1 AND id = $4) \
+         ON CONFLICT (tenant_id, source, code) DO UPDATE SET office_id = EXCLUDED.office_id";
+
+    pub const SOURCE_DELETE: &str = "DELETE FROM alc_api.tenko_office_sources \
+         WHERE tenant_id = $1 AND source = $2 AND code = $3";
+}
+
+impl TxOutput for DbBook {}
+impl TxOutput for SourcesData {}
+
+/// [`Store`] の postgres での実装。接続は 1 本 (リクエストごとに worker が張る)
+pub struct PgStore(Mutex<PgClient>);
+
+impl PgStore {
+    pub fn new(pg: PgClient) -> Self {
+        Self(Mutex::new(pg))
+    }
+}
+
+fn offices(rows: &[tokio_postgres::Row]) -> Vec<Office> {
+    rows.iter()
+        .map(|r| Office {
+            id: r.get(0),
+            name: r.get(1),
+        })
+        .collect()
+}
+
+fn sources(rows: &[tokio_postgres::Row]) -> Vec<Source> {
+    rows.iter()
+        .map(|r| Source {
+            source: r.get(0),
+            code: r.get(1),
+            office_id: r.get(2),
+        })
+        .collect()
+}
+
+impl Store for PgStore {
+    fn book(&self, tenant_id: Uuid, date: NaiveDate) -> BoxFuture<'_, Result<DbBook, StoreError>> {
+        Box::pin(async move {
+            let (from, to) = jst_day_range(date);
+            let mut pg = self.0.lock().await;
+            pg.tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move {
+                    let records = tx
+                        .query_typed(
+                            sql::RECORDS,
+                            &[
+                                (&tenant_id, Type::UUID),
+                                (&from, Type::TIMESTAMPTZ),
+                                (&to, Type::TIMESTAMPTZ),
+                            ],
+                        )
+                        .await?;
+                    let operations = tx
+                        .query_typed(
+                            sql::OPERATIONS,
+                            &[(&tenant_id, Type::UUID), (&date, Type::DATE)],
+                        )
+                        .await?;
+                    let employees = tx
+                        .query_typed(sql::EMPLOYEES, &[(&tenant_id, Type::UUID)])
+                        .await?;
+                    let office_rows = tx
+                        .query_typed(sql::OFFICES, &[(&tenant_id, Type::UUID)])
+                        .await?;
+                    let source_rows = tx
+                        .query_typed(sql::SOURCES, &[(&tenant_id, Type::UUID)])
+                        .await?;
+                    Ok(DbBook {
+                        records: records
+                            .iter()
+                            .map(|r| TenkoRec {
+                                employee_id: r.get(0),
+                                tenko_type: r.get(1),
+                                recorded_at: r.get(2),
+                                tenko_method: r.get(3),
+                                alcohol_result: r.get(4),
+                                alcohol_value: r.get(5),
+                                manager_name: r.get(6),
+                            })
+                            .collect(),
+                        operations: operations
+                            .iter()
+                            .map(|r| DtakoOp {
+                                driver_id: r.get(0),
+                                office_cd: r.get(1),
+                                office_name: r.get(2),
+                                departure_at: r.get(3),
+                                return_at: r.get(4),
+                                garage_out_at: r.get(5),
+                                garage_in_at: r.get(6),
+                            })
+                            .collect(),
+                        employees: employees
+                            .iter()
+                            .map(|r| Employee {
+                                id: r.get(0),
+                                name: r.get(1),
+                                driver_cd: r.get(2),
+                                active: r.get(3),
+                            })
+                            .collect(),
+                        offices: offices(&office_rows),
+                        sources: sources(&source_rows),
+                    })
+                })
+            })
+            .await
+            .map_err(|_| StoreError)
+        })
+    }
+
+    fn sources(&self, tenant_id: Uuid) -> BoxFuture<'_, Result<SourcesData, StoreError>> {
+        Box::pin(async move {
+            let mut pg = self.0.lock().await;
+            pg.tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move {
+                    let office_rows = tx
+                        .query_typed(sql::OFFICES, &[(&tenant_id, Type::UUID)])
+                        .await?;
+                    let dtako = tx
+                        .query_typed(sql::DTAKO_OFFICES, &[(&tenant_id, Type::UUID)])
+                        .await?;
+                    let source_rows = tx
+                        .query_typed(sql::SOURCES, &[(&tenant_id, Type::UUID)])
+                        .await?;
+                    Ok(SourcesData {
+                        offices: offices(&office_rows),
+                        dtako_offices: dtako.iter().map(|r| (r.get(0), r.get(1))).collect(),
+                        sources: sources(&source_rows),
+                    })
+                })
+            })
+            .await
+            .map_err(|_| StoreError)
+        })
+    }
+
+    fn put_source(&self, tenant_id: Uuid, s: Source) -> BoxFuture<'_, Result<bool, StoreError>> {
+        Box::pin(async move {
+            let mut pg = self.0.lock().await;
+            pg.tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move {
+                    let n = tx
+                        .execute_typed(
+                            sql::SOURCE_UPSERT,
+                            &[
+                                (&tenant_id, Type::UUID),
+                                (&s.source, Type::TEXT),
+                                (&s.code, Type::TEXT),
+                                (&s.office_id, Type::UUID),
+                            ],
+                        )
+                        .await?;
+                    Ok(n > 0)
+                })
+            })
+            .await
+            .map_err(|_| StoreError)
+        })
+    }
+
+    fn delete_source(
+        &self,
+        tenant_id: Uuid,
+        source: String,
+        code: String,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        Box::pin(async move {
+            let mut pg = self.0.lock().await;
+            pg.tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move {
+                    tx.execute_typed(
+                        sql::SOURCE_DELETE,
+                        &[
+                            (&tenant_id, Type::UUID),
+                            (&source, Type::TEXT),
+                            (&code, Type::TEXT),
+                        ],
+                    )
+                    .await?;
+                    Ok(())
+                })
+            })
+            .await
+            .map_err(|_| StoreError)
+        })
+    }
+}
+
+/// DB に繋がない口 (health) で state を埋めるための [`Store`]。どの読み書きも失敗する
+pub struct NoStore;
+
+impl Store for NoStore {
+    fn book(&self, _: Uuid, _: NaiveDate) -> BoxFuture<'_, Result<DbBook, StoreError>> {
+        Box::pin(async { Err(StoreError) })
+    }
+
+    fn sources(&self, _: Uuid) -> BoxFuture<'_, Result<SourcesData, StoreError>> {
+        Box::pin(async { Err(StoreError) })
+    }
+
+    fn put_source(&self, _: Uuid, _: Source) -> BoxFuture<'_, Result<bool, StoreError>> {
+        Box::pin(async { Err(StoreError) })
+    }
+
+    fn delete_source(
+        &self,
+        _: Uuid,
+        _: String,
+        _: String,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        Box::pin(async { Err(StoreError) })
+    }
+}

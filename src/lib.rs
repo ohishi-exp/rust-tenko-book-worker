@@ -2,6 +2,7 @@
 //! workers-rs (`http` / `axum` feature) に載せる。下敷きは ohishi-exp/rust-leave-worker
 //! (型は ippoan/alc-vein-worker・ippoan/alc-dtako-worker と同じ)。
 //! DB への経路 (staging = DO の PGlite、本番 = Hyperdrive) は [`db::connect`] の 1 か所で出し分ける。
+//! 一番星 Worker は Service Binding `ICHIBAN_DB` (本番だけ。staging には無く、点呼簿は一番星なしで組み立てる)。
 //! 口はすべて `/api/tenko-book/…` (auth-worker の `/alc-proxy` が `/api/…` のまま Service Binding で転送する)。
 //!
 //! **この Worker は JWT を検証せず、auth-worker が付け直した tenant / user ヘッダーを信頼する**
@@ -13,13 +14,27 @@
 // crates/tenko-book だけを検査させる
 #![cfg(target_arch = "wasm32")]
 
+mod bindings;
 mod db;
+
+use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{HeaderValue, Response, StatusCode};
-use tenko_book::{app, HEALTH_PATH};
+use tenko_book::ichiban::IchibanApi;
+use tenko_book::pg::{NoStore, PgStore, Store};
+use tenko_book::{app, BookState, LogSink, HEALTH_PATH};
 use tower_service::Service;
 use worker::{console_error, event, Context, Env, HttpRequest, Result, WorkerVersionMetadata};
+
+use crate::bindings::IchibanBinding;
+
+/// 一番星 Worker の Service Binding (本番だけ。staging には置かない — 一番星 Worker に staging は無い)
+const ICHIBAN_DB_BINDING: &str = "ICHIBAN_DB";
+
+fn log_sink() -> LogSink {
+    Arc::new(|message| console_error!("tenko-book: {message}"))
+}
 
 fn error_response(status: StatusCode, code: &str) -> Response<Body> {
     let mut resp = Response::new(Body::from(format!(r#"{{"error":"{code}"}}"#)));
@@ -29,13 +44,13 @@ fn error_response(status: StatusCode, code: &str) -> Response<Body> {
 
 #[event(fetch)]
 async fn fetch(req: HttpRequest, env: Env, _ctx: Context) -> Result<Response<Body>> {
-    // health (認可の外) は DB に繋がずに返す。それ以外は routing の前に繋ぐ (ippoan/alc-vein-worker と同じ)。
-    // 雛形の時点では口が DB を使わないので、繋がることの確かめだけ (client は本体のタスクで state に載せる)
-    let _pg = if req.uri().path() == HEALTH_PATH {
-        None
+    // health (認可の外) は DB に繋がずに返す (state の DB は常に失敗する NoStore)。それ以外は routing の前に繋ぐ
+    // (ippoan/alc-vein-worker と同じ)
+    let store: Arc<dyn Store> = if req.uri().path() == HEALTH_PATH {
+        Arc::new(NoStore)
     } else {
         match db::connect(&env).await {
-            Ok(c) => Some(c),
+            Ok(c) => Arc::new(PgStore::new(c)),
             Err(db::ConnectError::NotConfigured) => {
                 console_error!("tenko-book: {}", db::ConnectError::NotConfigured);
                 return Ok(error_response(
@@ -52,7 +67,16 @@ async fn fetch(req: HttpRequest, env: Env, _ctx: Context) -> Result<Response<Bod
             }
         }
     };
-    let mut resp = match app().call(req).await {
+    let ichiban = env
+        .service(ICHIBAN_DB_BINDING)
+        .ok()
+        .map(|f| Arc::new(IchibanBinding::new(f)) as Arc<dyn IchibanApi>);
+    let state = BookState {
+        store,
+        ichiban,
+        log: log_sink(),
+    };
+    let mut resp = match app(state).call(req).await {
         Ok(r) => r,
         Err(e) => match e {},
     };

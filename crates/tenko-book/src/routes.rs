@@ -3,32 +3,100 @@
 //! - `GET /api/tenko-book/health` — **認可の外** (`{"ok":true}`)。worker は DB に繋がずに返す
 //! - `GET /api/tenko-book/me` — 認可の内側 (tenant ヘッダー + AuthUser)。tenant_id と email を返す
 //!   (front の雛形の疎通確認用)
+//! - `GET /api/tenko-book/book?date=YYYY-MM-DD` — その日 (JST) の点呼簿 (点呼の営業所ごとの表と所属未確定。`book::build`)。
+//!   一番星に届かなければ `ichiban.ok = false` で、点呼とデジタコだけで組み立てる (500 にしない)
+//! - `GET /api/tenko-book/office-sources` — 対応表の登録画面の材料 (営業所・一番星の部門・デジタコの営業所・対応表)
+//! - `PUT /api/tenko-book/office-sources/{source}/{code}` body `{office_id}` — 対応表の upsert
+//! - `DELETE /api/tenko-book/office-sources/{source}/{code}` — 対応表の 1 行を消す (無くても 204)
+//!
+//! 対応表の書き込みは role が admin か manager のときだけ (それ以外 403)。読みは認可の内側の誰でも。
+//! 応答とログには固定の語だけを出す (識別子・入力値・生のエラー文を出さない)。
 //!
 //! 新しい口は認可の内側 (`tenant_router`) に足す。
 
+use std::sync::Arc;
+
 use alc_core_wasm::{require_tenant_header, AuthUser};
-use axum::routing::get;
+use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, put};
 use axum::{middleware, Extension, Json, Router};
+use chrono::NaiveDate;
+use serde::Deserialize;
 use serde_json::{json, Value};
+use uuid::Uuid;
 
 use crate::auth::require_auth_user;
+use crate::book::{self, is_source, Source};
+use crate::ichiban::{self, IchibanApi};
+use crate::pg::Store;
 
 /// 認可の外に置く唯一の口 (worker はこの path だけ DB に繋がない)
 pub const HEALTH_PATH: &str = "/api/tenko-book/health";
 
+/// 対応表のコードの長さの上限 (文字数)
+const MAX_CODE_CHARS: usize = 64;
+
+/// ログの出し先 (worker は console_error)。渡すのは固定の語だけ
+pub type LogSink = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// 口が使うもの (worker がリクエストごとに組む)
+#[derive(Clone)]
+pub struct BookState {
+    pub store: Arc<dyn Store>,
+    /// 一番星 Worker の binding。無い環境 (staging) では `None` (一番星なしで組み立てる)
+    pub ichiban: Option<Arc<dyn IchibanApi>>,
+    pub log: LogSink,
+}
+
 /// 全体の router。health は認可の外、それ以外の `/api/…` は tenant ヘッダー → AuthUser の順で確かめる
-pub fn app() -> Router {
+pub fn app(state: BookState) -> Router {
     Router::new()
         .route(HEALTH_PATH, get(health))
         .nest("/api", tenant_router())
+        .with_state(state)
 }
 
 /// 認可の内側。tenant の layer は nest の中の route に掛かる (当たらない path は layer を通らずに 404。データは返さない)
-fn tenant_router() -> Router {
+fn tenant_router() -> Router<BookState> {
     Router::new()
         .route("/tenko-book/me", get(me))
+        .route("/tenko-book/book", get(get_book))
+        .route("/tenko-book/office-sources", get(get_sources))
+        .route(
+            "/tenko-book/office-sources/{source}/{code}",
+            put(put_source).delete(delete_source),
+        )
         .route_layer(middleware::from_fn(require_auth_user))
         .layer(middleware::from_fn(require_tenant_header))
+}
+
+fn error(status: StatusCode, code: &str) -> Response {
+    (status, Json(json!({ "error": code }))).into_response()
+}
+
+fn internal(state: &BookState, what: &str) -> Response {
+    (state.log)(what);
+    error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
+}
+
+/// 対応表を書ける人 (role が admin か manager)
+fn can_write(user: &AuthUser) -> bool {
+    matches!(user.role.as_str(), "admin" | "manager")
+}
+
+/// パスの source と code を確かめる (source は 2 つのどちらか、code は前後の空白を除いて 1〜64 文字)
+fn source_key(source: &str, code: &str) -> Result<String, &'static str> {
+    if !is_source(source) {
+        return Err("invalid_source");
+    }
+    let code = code.trim();
+    if code.is_empty() || code.chars().count() > MAX_CODE_CHARS {
+        return Err("invalid_code");
+    }
+    Ok(code.to_owned())
 }
 
 async fn health() -> Json<Value> {
@@ -39,50 +107,313 @@ async fn me(Extension(user): Extension<AuthUser>) -> Json<Value> {
     Json(json!({ "tenant_id": user.tenant_id, "email": user.email }))
 }
 
+#[derive(Deserialize)]
+struct BookQuery {
+    date: Option<String>,
+}
+
+async fn get_book(
+    State(state): State<BookState>,
+    Extension(user): Extension<AuthUser>,
+    query: Result<Query<BookQuery>, QueryRejection>,
+) -> Response {
+    let Some(date) = query
+        .ok()
+        .and_then(|Query(q)| q.date)
+        .and_then(|d| NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok())
+    else {
+        return error(StatusCode::BAD_REQUEST, "invalid_date");
+    };
+    let db = match state.store.book(user.tenant_id, date).await {
+        Ok(db) => db,
+        Err(_) => return internal(&state, "book: db"),
+    };
+    let ichiban = ichiban::load(state.ichiban.as_deref(), date).await;
+    if ichiban.is_none() && state.ichiban.is_some() {
+        (state.log)("book: ichiban unavailable");
+    }
+    Json(book::build(date, &db, ichiban.as_ref())).into_response()
+}
+
+async fn get_sources(
+    State(state): State<BookState>,
+    Extension(user): Extension<AuthUser>,
+) -> Response {
+    let data = match state.store.sources(user.tenant_id).await {
+        Ok(d) => d,
+        Err(_) => return internal(&state, "office-sources: db"),
+    };
+    let depts = ichiban::departments(state.ichiban.as_deref()).await;
+    if depts.is_none() && state.ichiban.is_some() {
+        (state.log)("office-sources: ichiban unavailable");
+    }
+    let code_name = |(code, name): (String, String)| json!({ "code": code, "name": name });
+    Json(json!({
+        "offices": data.offices,
+        "ichiban_depts": depts.clone().unwrap_or_default().into_iter().map(code_name).collect::<Vec<_>>(),
+        "ichiban_ok": depts.is_some(),
+        "dtako_offices": data.dtako_offices.into_iter().map(code_name).collect::<Vec<_>>(),
+        "sources": data.sources,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct PutBody {
+    office_id: Uuid,
+}
+
+async fn put_source(
+    State(state): State<BookState>,
+    Extension(user): Extension<AuthUser>,
+    Path((source, code)): Path<(String, String)>,
+    body: Result<Json<PutBody>, JsonRejection>,
+) -> Response {
+    if !can_write(&user) {
+        return error(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let code = match source_key(&source, &code) {
+        Ok(c) => c,
+        Err(code) => return error(StatusCode::BAD_REQUEST, code),
+    };
+    let Ok(Json(body)) = body else {
+        return error(StatusCode::BAD_REQUEST, "invalid_body");
+    };
+    let row = Source {
+        source,
+        code,
+        office_id: body.office_id,
+    };
+    match state.store.put_source(user.tenant_id, row.clone()).await {
+        Ok(true) => Json(row).into_response(),
+        Ok(false) => error(StatusCode::BAD_REQUEST, "invalid_office"),
+        Err(_) => internal(&state, "office-sources: db"),
+    }
+}
+
+async fn delete_source(
+    State(state): State<BookState>,
+    Extension(user): Extension<AuthUser>,
+    Path((source, code)): Path<(String, String)>,
+) -> Response {
+    if !can_write(&user) {
+        return error(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let code = match source_key(&source, &code) {
+        Ok(c) => c,
+        Err(code) => return error(StatusCode::BAD_REQUEST, code),
+    };
+    match state
+        .store
+        .delete_source(user.tenant_id, source, code)
+        .await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(_) => internal(&state, "office-sources: db"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::book::{DbBook, Employee, Office, TenkoRec};
+    use crate::ichiban::tests::{fake, FakeIchiban};
+    use crate::pg::{SourcesData, StoreError};
     use axum::body::{to_bytes, Body};
-    use axum::http::{Request, StatusCode};
+    use axum::http::Request;
+    use futures_util::future::BoxFuture;
+    use std::sync::Mutex;
     use tower::ServiceExt;
 
     const TENANT: &str = "11111111-1111-4111-8111-111111111111";
     const USER: &str = "22222222-2222-4222-8222-222222222222";
+    const OFFICE: &str = "33333333-3333-4333-8333-333333333333";
 
-    async fn call(path: &str, headers: &[(&str, &str)]) -> (StatusCode, Value) {
-        let mut req = Request::builder().uri(path);
-        for (k, v) in headers {
-            req = req.header(*k, *v);
-        }
-        let resp = app()
-            .oneshot(req.body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        let status = resp.status();
-        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-        let value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-        (status, value)
+    /// 偽物の DB。結果を差し、呼ばれた引数を記録する
+    struct FakeStore {
+        book: Result<DbBook, StoreError>,
+        sources: Result<SourcesData, StoreError>,
+        put: Result<bool, StoreError>,
+        delete: Result<(), StoreError>,
+        calls: Mutex<Vec<String>>,
     }
 
-    fn user_headers() -> Vec<(&'static str, &'static str)> {
+    impl FakeStore {
+        fn ok() -> Self {
+            Self {
+                book: Ok(DbBook {
+                    records: vec![TenkoRec {
+                        employee_id: Uuid::from_u128(1),
+                        tenko_type: "pre_operation".into(),
+                        recorded_at: "2026-12-06T22:00:00Z".parse().unwrap(),
+                        tenko_method: "対面点呼".into(),
+                        alcohol_result: None,
+                        alcohol_value: None,
+                        manager_name: None,
+                    }],
+                    employees: vec![Employee {
+                        id: Uuid::from_u128(1),
+                        name: "佐藤".into(),
+                        driver_cd: Some("101".into()),
+                        active: true,
+                    }],
+                    offices: vec![Office {
+                        id: OFFICE.parse().unwrap(),
+                        name: "本社".into(),
+                    }],
+                    ..DbBook::default()
+                }),
+                sources: Ok(SourcesData {
+                    offices: vec![Office {
+                        id: OFFICE.parse().unwrap(),
+                        name: "本社".into(),
+                    }],
+                    dtako_offices: vec![("1".into(), "本社営業所".into())],
+                    sources: vec![Source {
+                        source: "dtako_office".into(),
+                        code: "1".into(),
+                        office_id: OFFICE.parse().unwrap(),
+                    }],
+                }),
+                put: Ok(true),
+                delete: Ok(()),
+                calls: Mutex::new(vec![]),
+            }
+        }
+
+        fn failing() -> Self {
+            Self {
+                book: Err(StoreError),
+                sources: Err(StoreError),
+                put: Err(StoreError),
+                delete: Err(StoreError),
+                calls: Mutex::new(vec![]),
+            }
+        }
+
+        fn call(&self, s: String) {
+            self.calls.lock().unwrap().push(s);
+        }
+    }
+
+    impl Store for FakeStore {
+        fn book(&self, t: Uuid, d: NaiveDate) -> BoxFuture<'_, Result<DbBook, StoreError>> {
+            self.call(format!("book {t} {d}"));
+            let r = self.book.clone();
+            Box::pin(async move { r })
+        }
+
+        fn sources(&self, t: Uuid) -> BoxFuture<'_, Result<SourcesData, StoreError>> {
+            self.call(format!("sources {t}"));
+            let r = self.sources.clone();
+            Box::pin(async move { r })
+        }
+
+        fn put_source(&self, t: Uuid, s: Source) -> BoxFuture<'_, Result<bool, StoreError>> {
+            self.call(format!("put {t} {} {} {}", s.source, s.code, s.office_id));
+            let r = self.put;
+            Box::pin(async move { r })
+        }
+
+        fn delete_source(
+            &self,
+            t: Uuid,
+            source: String,
+            code: String,
+        ) -> BoxFuture<'_, Result<(), StoreError>> {
+            self.call(format!("delete {t} {source} {code}"));
+            let r = self.delete;
+            Box::pin(async move { r })
+        }
+    }
+
+    struct Harness {
+        store: Arc<FakeStore>,
+        logs: Arc<Mutex<Vec<String>>>,
+        state: BookState,
+    }
+
+    fn harness(store: FakeStore, ichiban: Option<FakeIchiban>) -> Harness {
+        let store = Arc::new(store);
+        let logs = Arc::new(Mutex::new(vec![]));
+        let sink = logs.clone();
+        let state = BookState {
+            store: store.clone(),
+            ichiban: ichiban.map(|i| Arc::new(i) as Arc<dyn IchibanApi>),
+            log: Arc::new(move |m: &str| sink.lock().unwrap().push(m.to_owned())),
+        };
+        Harness { store, logs, state }
+    }
+
+    impl Harness {
+        fn calls(&self) -> Vec<String> {
+            self.store.calls.lock().unwrap().clone()
+        }
+
+        fn logs(&self) -> Vec<String> {
+            self.logs.lock().unwrap().clone()
+        }
+
+        async fn call(
+            &self,
+            method: &str,
+            path: &str,
+            headers: &[(&str, &str)],
+            body: Option<&str>,
+        ) -> (StatusCode, Value) {
+            let mut req = Request::builder().method(method).uri(path);
+            for (k, v) in headers {
+                req = req.header(*k, *v);
+            }
+            let body = match body {
+                Some(b) => {
+                    req = req.header("Content-Type", "application/json");
+                    Body::from(b.to_owned())
+                }
+                None => Body::empty(),
+            };
+            let resp = app(self.state.clone())
+                .oneshot(req.body(body).unwrap())
+                .await
+                .unwrap();
+            let status = resp.status();
+            let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            (status, value)
+        }
+    }
+
+    fn headers_as(role: &'static str) -> Vec<(&'static str, &'static str)> {
         vec![
             ("X-Tenant-ID", TENANT),
             ("X-User-ID", USER),
             ("X-User-Email", "a@example.com"),
-            ("X-User-Role", "viewer"),
+            ("X-User-Role", role),
         ]
+    }
+
+    fn user_headers() -> Vec<(&'static str, &'static str)> {
+        headers_as("viewer")
+    }
+
+    fn ok_harness() -> Harness {
+        harness(FakeStore::ok(), Some(fake()))
     }
 
     #[tokio::test]
     async fn health_is_outside_auth() {
-        let (status, body) = call(HEALTH_PATH, &[]).await;
+        let h = harness(FakeStore::failing(), None);
+        let (status, body) = h.call("GET", HEALTH_PATH, &[], None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, json!({ "ok": true }));
+        assert!(h.calls().is_empty());
     }
 
     #[tokio::test]
     async fn me_returns_tenant_and_email() {
-        let (status, body) = call("/api/tenko-book/me", &user_headers()).await;
+        let (status, body) = ok_harness()
+            .call("GET", "/api/tenko-book/me", &user_headers(), None)
+            .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             body,
@@ -92,7 +423,15 @@ mod tests {
 
     #[tokio::test]
     async fn me_without_auth_user_is_401() {
-        let (status, body) = call("/api/tenko-book/me", &[("X-Tenant-ID", TENANT)]).await;
+        let h = ok_harness();
+        let (status, body) = h
+            .call(
+                "GET",
+                "/api/tenko-book/me",
+                &[("X-Tenant-ID", TENANT)],
+                None,
+            )
+            .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert_eq!(body, json!({ "error": "unauthorized" }));
         // 3 つのうち 1 つでも欠けたら AuthUser は無い
@@ -101,30 +440,349 @@ mod tests {
                 .into_iter()
                 .filter(|(k, _)| *k != skip)
                 .collect();
-            let (status, _) = call("/api/tenko-book/me", &headers).await;
+            let (status, _) = h.call("GET", "/api/tenko-book/me", &headers, None).await;
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{skip}");
         }
+        // 新しい口も認可の内側
+        for (method, path) in [
+            ("GET", "/api/tenko-book/book?date=2026-12-07"),
+            ("GET", "/api/tenko-book/office-sources"),
+            ("DELETE", "/api/tenko-book/office-sources/dtako_office/1"),
+        ] {
+            let (status, _) = h.call(method, path, &[("X-Tenant-ID", TENANT)], None).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+        }
+        assert!(h.calls().is_empty());
     }
 
     #[tokio::test]
     async fn without_tenant_header_is_4xx() {
+        let h = ok_harness();
         let headers: Vec<_> = user_headers()
             .into_iter()
             .filter(|(k, _)| *k != "X-Tenant-ID")
             .collect();
-        let (status, _) = call("/api/tenko-book/me", &headers).await;
+        let (status, _) = h.call("GET", "/api/tenko-book/me", &headers, None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
-        let (status, _) = call("/api/tenko-book/me", &[("X-Tenant-ID", "not-a-uuid")]).await;
+        let (status, _) = h
+            .call(
+                "GET",
+                "/api/tenko-book/me",
+                &[("X-Tenant-ID", "not-a-uuid")],
+                None,
+            )
+            .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
     async fn unknown_path_under_api_is_404_with_or_without_tenant_header() {
         // route_layer はどの route にも当たらない path には掛からない。tenant ヘッダーの有無に関わらず 404 で、本文 (データ) は返さない
+        let h = ok_harness();
         for headers in [vec![], user_headers()] {
-            let (status, body) = call("/api/tenko-book/nope", &headers).await;
+            let (status, body) = h.call("GET", "/api/tenko-book/nope", &headers, None).await;
             assert_eq!(status, StatusCode::NOT_FOUND);
             assert_eq!(body, Value::Null);
         }
+    }
+
+    #[tokio::test]
+    async fn book_assembles_db_and_ichiban() {
+        let h = ok_harness();
+        let (status, body) = h
+            .call(
+                "GET",
+                "/api/tenko-book/book?date=2026-12-07",
+                &user_headers(),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(h.calls(), [format!("book {TENANT} 2026-12-07")]);
+        assert_eq!(body["date"], "2026-12-07");
+        assert_eq!(body["ichiban"], json!({ "ok": true, "truncated": false }));
+        assert_eq!(body["offices"][0]["office_name"], "本社");
+        // 一番星の部門 10 は対応表に無い。デジタコの運行も無いので dtako_missing
+        assert_eq!(body["unassigned"][0]["reason"], "dtako_missing");
+        assert_eq!(body["unassigned"][0]["row"]["name"], "佐藤");
+        assert_eq!(
+            body["unassigned"][0]["ichiban_dept"],
+            json!({ "code": "10", "name": "第一部" })
+        );
+        assert_eq!(
+            body["unassigned"][0]["row"]["trips"][0]["customer_name"],
+            "得意先甲"
+        );
+        assert!(h.logs().is_empty());
+    }
+
+    #[tokio::test]
+    async fn book_without_ichiban_is_still_200() {
+        // binding が無い (staging) → ログ無し / 在るのに届かない → ログは固定の語だけ
+        for (ichiban, logs) in [
+            (None, vec![]),
+            (
+                Some(FakeIchiban(vec![])),
+                vec!["book: ichiban unavailable".to_owned()],
+            ),
+        ] {
+            let h = harness(FakeStore::ok(), ichiban);
+            let (status, body) = h
+                .call(
+                    "GET",
+                    "/api/tenko-book/book?date=2026-12-07",
+                    &user_headers(),
+                    None,
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body["ichiban"], json!({ "ok": false, "truncated": false }));
+            assert_eq!(body["unassigned"][0]["reason"], "ichiban_missing");
+            assert_eq!(h.logs(), logs);
+        }
+    }
+
+    #[tokio::test]
+    async fn book_rejects_bad_date_and_hides_db_errors() {
+        let h = ok_harness();
+        for path in [
+            "/api/tenko-book/book",
+            "/api/tenko-book/book?date=",
+            "/api/tenko-book/book?date=2026-13-01",
+            "/api/tenko-book/book?date=20261207",
+        ] {
+            let (status, body) = h.call("GET", path, &user_headers(), None).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+            assert_eq!(body, json!({ "error": "invalid_date" }));
+        }
+        assert!(h.calls().is_empty());
+
+        let h = harness(FakeStore::failing(), Some(fake()));
+        let (status, body) = h
+            .call(
+                "GET",
+                "/api/tenko-book/book?date=2026-12-07",
+                &user_headers(),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body, json!({ "error": "internal_error" }));
+        assert_eq!(h.logs(), ["book: db"]);
+    }
+
+    #[tokio::test]
+    async fn office_sources_lists_everything() {
+        let h = ok_harness();
+        let (status, body) = h
+            .call(
+                "GET",
+                "/api/tenko-book/office-sources",
+                &user_headers(),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(h.calls(), [format!("sources {TENANT}")]);
+        assert_eq!(
+            body,
+            json!({
+                "offices": [{ "id": OFFICE, "name": "本社" }],
+                "ichiban_depts": [{ "code": "10", "name": "第一部" }, { "code": "20", "name": "第二部" }],
+                "ichiban_ok": true,
+                "dtako_offices": [{ "code": "1", "name": "本社営業所" }],
+                "sources": [{ "source": "dtako_office", "code": "1", "office_id": OFFICE }],
+            })
+        );
+
+        // 一番星に届かなければ部門は空 + ichiban_ok: false
+        let h = harness(FakeStore::ok(), Some(FakeIchiban(vec![])));
+        let (status, body) = h
+            .call(
+                "GET",
+                "/api/tenko-book/office-sources",
+                &user_headers(),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["ichiban_depts"], json!([]));
+        assert_eq!(body["ichiban_ok"], false);
+        assert_eq!(h.logs(), ["office-sources: ichiban unavailable"]);
+
+        let h = harness(FakeStore::ok(), None);
+        let (_, body) = h
+            .call(
+                "GET",
+                "/api/tenko-book/office-sources",
+                &user_headers(),
+                None,
+            )
+            .await;
+        assert_eq!(body["ichiban_ok"], false);
+        assert!(h.logs().is_empty());
+
+        let h = harness(FakeStore::failing(), Some(fake()));
+        let (status, body) = h
+            .call(
+                "GET",
+                "/api/tenko-book/office-sources",
+                &user_headers(),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body, json!({ "error": "internal_error" }));
+        assert_eq!(h.logs(), ["office-sources: db"]);
+    }
+
+    #[tokio::test]
+    async fn put_source_upserts_for_admin_and_manager() {
+        let body = format!(r#"{{"office_id":"{OFFICE}"}}"#);
+        for role in ["admin", "manager"] {
+            let h = ok_harness();
+            let (status, resp) = h
+                .call(
+                    "PUT",
+                    "/api/tenko-book/office-sources/ichiban_dept/%2010%20",
+                    &headers_as(role),
+                    Some(&body),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{role}");
+            assert_eq!(
+                resp,
+                json!({ "source": "ichiban_dept", "code": "10", "office_id": OFFICE })
+            );
+            assert_eq!(
+                h.calls(),
+                [format!("put {TENANT} ichiban_dept 10 {OFFICE}")]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn put_source_rejects() {
+        let good = format!(r#"{{"office_id":"{OFFICE}"}}"#);
+        let long = format!(
+            "/api/tenko-book/office-sources/dtako_office/{}",
+            "1".repeat(65)
+        );
+        type Case<'a> = (
+            Vec<(&'a str, &'a str)>,
+            &'a str,
+            &'a str,
+            StatusCode,
+            &'a str,
+        );
+        let cases: Vec<Case> = vec![
+            (
+                user_headers(),
+                "/api/tenko-book/office-sources/dtako_office/1",
+                &good,
+                StatusCode::FORBIDDEN,
+                "forbidden",
+            ),
+            (
+                headers_as("admin"),
+                "/api/tenko-book/office-sources/other/1",
+                &good,
+                StatusCode::BAD_REQUEST,
+                "invalid_source",
+            ),
+            (
+                headers_as("admin"),
+                "/api/tenko-book/office-sources/dtako_office/%20",
+                &good,
+                StatusCode::BAD_REQUEST,
+                "invalid_code",
+            ),
+            (
+                headers_as("admin"),
+                &long,
+                &good,
+                StatusCode::BAD_REQUEST,
+                "invalid_code",
+            ),
+            (
+                headers_as("admin"),
+                "/api/tenko-book/office-sources/dtako_office/1",
+                "{}",
+                StatusCode::BAD_REQUEST,
+                "invalid_body",
+            ),
+            (
+                headers_as("admin"),
+                "/api/tenko-book/office-sources/dtako_office/1",
+                r#"{"office_id":"x"}"#,
+                StatusCode::BAD_REQUEST,
+                "invalid_body",
+            ),
+        ];
+        let h = ok_harness();
+        for (headers, path, body, want, code) in cases {
+            let (status, resp) = h.call("PUT", path, &headers, Some(body)).await;
+            assert_eq!(status, want, "{path} {body}");
+            assert_eq!(resp, json!({ "error": code }));
+        }
+        assert!(h.calls().is_empty());
+
+        // 営業所がテナントに無い → 400 / DB の失敗 → 500
+        let mut store = FakeStore::ok();
+        store.put = Ok(false);
+        for (h, want, code) in [
+            (
+                harness(store, None),
+                StatusCode::BAD_REQUEST,
+                "invalid_office",
+            ),
+            (
+                harness(FakeStore::failing(), None),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+            ),
+        ] {
+            let (status, resp) = h
+                .call(
+                    "PUT",
+                    "/api/tenko-book/office-sources/dtako_office/1",
+                    &headers_as("manager"),
+                    Some(&good),
+                )
+                .await;
+            assert_eq!(status, want);
+            assert_eq!(resp, json!({ "error": code }));
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_source() {
+        let h = ok_harness();
+        let path = "/api/tenko-book/office-sources/dtako_office/1";
+        let (status, body) = h.call("DELETE", path, &headers_as("admin"), None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(body, Value::Null);
+        assert_eq!(h.calls(), [format!("delete {TENANT} dtako_office 1")]);
+
+        let (status, body) = h.call("DELETE", path, &user_headers(), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body, json!({ "error": "forbidden" }));
+        let (status, body) = h
+            .call(
+                "DELETE",
+                "/api/tenko-book/office-sources/x/1",
+                &headers_as("admin"),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body, json!({ "error": "invalid_source" }));
+        assert_eq!(h.calls().len(), 1);
+
+        let h = harness(FakeStore::failing(), None);
+        let (status, body) = h.call("DELETE", path, &headers_as("manager"), None).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body, json!({ "error": "internal_error" }));
+        assert_eq!(h.logs(), ["office-sources: db"]);
     }
 }
