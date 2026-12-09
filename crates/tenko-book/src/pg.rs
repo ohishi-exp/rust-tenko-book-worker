@@ -17,8 +17,10 @@ use tokio_postgres::types::Type;
 use uuid::Uuid;
 
 use crate::book::{
-    jst_day_range, office_order, DbBook, DtakoOp, Employee, Office, Source, TenkoRec,
+    jst_day_range, office_order, DbBook, DtakoOp, Employee, LocationCandidate, Office, Source,
+    TenkoRec,
 };
+use crate::entry::{BookEntry, EntrySlot};
 use crate::vehicle_book::{running_range, DbVehicleBook, DtakoVehicle, LinkKind, TenkoLink};
 
 /// DB の失敗。中身は持たない (応答・ログに生のエラー文を出さない)
@@ -57,6 +59,55 @@ pub struct TenkoLinkHistory {
     pub tenko_record_id: Option<Uuid>,
     /// 借りた点呼の時刻 (NULL の行は null)
     pub recorded_at: Option<DateTime<Utc>>,
+    pub reason: String,
+    pub previous_label: String,
+    pub changed_by_name: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// 点呼の場所の登録 1 行 (tenko_record_locations へ足すもの。口で確かめ済み)
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct NewLocation {
+    pub tenko_record_id: Uuid,
+    /// `None` = 登録をやめる
+    pub office_id: Option<Uuid>,
+    pub reason: String,
+    pub previous_label: String,
+    pub changed_by_user_id: Uuid,
+    pub changed_by_name: String,
+}
+
+/// 点呼の場所の登録の履歴の 1 行 (`GET /tenko-locations`)
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LocationHistory {
+    pub office_id: Option<Uuid>,
+    /// 営業所名 (NULL の行は null)
+    pub office_name: Option<String>,
+    pub reason: String,
+    pub previous_label: String,
+    pub changed_by_name: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// 手書きの 1 行 (tenko_book_entries へ足すもの。口で確かめ済み)
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct NewEntry {
+    pub work_date: NaiveDate,
+    pub row_key: String,
+    pub slot: EntrySlot,
+    pub entry_key: String,
+    /// `None` = 手書きを消す
+    pub content: Option<serde_json::Value>,
+    pub reason: String,
+    pub previous_label: String,
+    pub changed_by_user_id: Uuid,
+    pub changed_by_name: String,
+}
+
+/// 手書きの履歴の 1 行 (`GET /entries`)
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct EntryHistory {
+    pub content: Option<serde_json::Value>,
     pub reason: String,
     pub previous_label: String,
     pub changed_by_name: String,
@@ -111,6 +162,46 @@ pub trait Store: Send + Sync {
         unko_no: String,
         employee_id: Uuid,
     ) -> BoxFuture<'_, Result<Vec<TenkoLinkHistory>, StoreError>>;
+    /// 点呼の場所の登録を 1 行足す。点呼か営業所 (NULL でないとき) がテナントのものでなければ `Ok(None)` (何も書かない)。
+    /// 足せたら created_at
+    fn add_location(
+        &self,
+        tenant_id: Uuid,
+        loc: NewLocation,
+    ) -> BoxFuture<'_, Result<Option<DateTime<Utc>>, StoreError>>;
+    /// その日 (JST) の点呼の、場所の一括登録の材料
+    fn location_candidates(
+        &self,
+        tenant_id: Uuid,
+        date: NaiveDate,
+    ) -> BoxFuture<'_, Result<Vec<LocationCandidate>, StoreError>>;
+    /// 場所の登録をまとめて足す (1 つの transaction)。その間に登録が入った点呼は足さない。足した数
+    fn add_locations(
+        &self,
+        tenant_id: Uuid,
+        locs: Vec<NewLocation>,
+    ) -> BoxFuture<'_, Result<u64, StoreError>>;
+    /// その点呼の場所の登録の履歴 (新しい順)
+    fn tenko_locations(
+        &self,
+        tenant_id: Uuid,
+        tenko_record_id: Uuid,
+    ) -> BoxFuture<'_, Result<Vec<LocationHistory>, StoreError>>;
+    /// 手書きを 1 行足す。created_at
+    fn add_entry(
+        &self,
+        tenant_id: Uuid,
+        entry: NewEntry,
+    ) -> BoxFuture<'_, Result<DateTime<Utc>, StoreError>>;
+    /// その欄 (日・行・欄・鍵) の手書きの履歴 (新しい順)
+    fn entries(
+        &self,
+        tenant_id: Uuid,
+        date: NaiveDate,
+        row_key: String,
+        slot: EntrySlot,
+        entry_key: String,
+    ) -> BoxFuture<'_, Result<Vec<EntryHistory>, StoreError>>;
 }
 
 pub mod sql {
@@ -118,7 +209,8 @@ pub mod sql {
     /// 無ければセッションの判定者) の順 (alc-tenko-worker の records.rs の LATERAL と同じ取り方)。
     /// 最後の 2 列は場所が空 (NULL か空白だけ) の記録だけ、その点呼のセッションの測定の端末 (measurements.device_id) が
     /// 今登録されている点呼の営業所 (tenko_office_devices) の id と名前 (営業所名・id の順。無ければ空の配列)。
-    /// 記録は書き換えず、表示のときに場所を補う (`book::tenko`)
+    /// 記録は書き換えず、表示のときに場所を補う (`book::tenko`)。
+    /// その後の 1 列は後から登録した場所 (tenko_record_locations の最新の行の営業所名。最新の行の営業所が NULL・登録が無ければ NULL)
     pub const RECORDS: &str = "SELECT r.employee_id, r.tenko_type, r.recorded_at, r.tenko_method, \
          r.alcohol_result, r.alcohol_value, \
          COALESCE(NULLIF(btrim(r.responsible_manager_name), ''), \
@@ -126,7 +218,7 @@ pub mod sql {
          r.self_declaration::text, r.daily_inspection::text, r.instruction, \
          r.report_vehicle_road_status, r.report_driver_alternation, r.report_no_report, \
          r.temperature, r.systolic, r.diastolic, r.location, r.id, \
-         COALESCE(dev.ids, '{}'), COALESCE(dev.names, '{}') \
+         COALESCE(dev.ids, '{}'), COALESCE(dev.names, '{}'), reg.name \
          FROM alc_api.tenko_records r \
          LEFT JOIN alc_api.tenko_sessions s ON s.id = r.session_id AND s.tenant_id = r.tenant_id \
          LEFT JOIN alc_api.employees e ON e.id = s.manager_judgment_by AND e.tenant_id = r.tenant_id \
@@ -140,8 +232,77 @@ pub mod sql {
              JOIN alc_api.tenko_offices o ON o.tenant_id = d.tenant_id AND o.id = d.office_id \
              WHERE NULLIF(btrim(r.location), '') IS NULL \
              AND m.tenant_id = r.tenant_id AND m.id = s.measurement_id) dev ON true \
+         LEFT JOIN LATERAL (SELECT lo.name FROM alc_api.tenko_record_locations l \
+             LEFT JOIN alc_api.tenko_offices lo ON lo.tenant_id = l.tenant_id AND lo.id = l.office_id \
+             WHERE l.tenant_id = r.tenant_id AND l.tenko_record_id = r.id \
+             ORDER BY l.created_at DESC, l.id DESC LIMIT 1) reg ON true \
          WHERE r.tenant_id = $1 AND r.recorded_at >= $2 AND r.recorded_at < $3 \
          ORDER BY r.recorded_at, r.id";
+
+    /// 場所の一括登録の材料 ($1 tenant_id / $2 以上 / $3 未満): 点呼の記録の場所、場所の登録が 1 行でもあるか、
+    /// 場所が空 (NULL か空白だけ) の記録だけ、その点呼の端末が今登録されている点呼の営業所の id (重複なし。RECORDS と同じ取り方)
+    pub const LOCATION_CANDIDATES: &str = "SELECT r.id, r.location, \
+         EXISTS (SELECT 1 FROM alc_api.tenko_record_locations l \
+             WHERE l.tenant_id = r.tenant_id AND l.tenko_record_id = r.id), \
+         COALESCE(dev.ids, '{}') \
+         FROM alc_api.tenko_records r \
+         LEFT JOIN alc_api.tenko_sessions s ON s.id = r.session_id AND s.tenant_id = r.tenant_id \
+         LEFT JOIN LATERAL (SELECT array_agg(DISTINCT o.id) AS ids \
+             FROM alc_api.measurements m \
+             JOIN alc_api.tenko_office_devices d ON d.tenant_id = m.tenant_id AND d.device_id = m.device_id \
+             JOIN alc_api.tenko_offices o ON o.tenant_id = d.tenant_id AND o.id = d.office_id \
+             WHERE NULLIF(btrim(r.location), '') IS NULL \
+             AND m.tenant_id = r.tenant_id AND m.id = s.measurement_id) dev ON true \
+         WHERE r.tenant_id = $1 AND r.recorded_at >= $2 AND r.recorded_at < $3 \
+         ORDER BY r.recorded_at, r.id";
+
+    /// 点呼の場所の登録を 1 行足す ($1 tenant_id / $2 tenko_record_id / $3 office_id / $4 reason / $5 previous_label /
+    /// $6 changed_by_user_id / $7 changed_by_name)。点呼がテナントに無い・営業所 (NULL でないとき) がテナントに無ければ 0 行
+    pub const LOCATION_INSERT: &str = "INSERT INTO alc_api.tenko_record_locations \
+         (tenant_id, tenko_record_id, office_id, reason, previous_label, changed_by_user_id, changed_by_name) \
+         SELECT $1, $2, $3, $4, $5, $6, $7 \
+         WHERE EXISTS (SELECT 1 FROM alc_api.tenko_records WHERE tenant_id = $1 AND id = $2) \
+         AND ($3 IS NULL OR EXISTS (SELECT 1 FROM alc_api.tenko_offices WHERE tenant_id = $1 AND id = $3)) \
+         RETURNING created_at";
+
+    /// 一括登録の 1 行 (引数は LOCATION_INSERT と同じ。営業所は NULL にしない)。その点呼に登録が既にあれば足さない
+    pub const LOCATION_BULK_INSERT: &str = "INSERT INTO alc_api.tenko_record_locations \
+         (tenant_id, tenko_record_id, office_id, reason, previous_label, changed_by_user_id, changed_by_name) \
+         SELECT $1, $2, $3, $4, $5, $6, $7 \
+         WHERE EXISTS (SELECT 1 FROM alc_api.tenko_records WHERE tenant_id = $1 AND id = $2) \
+         AND EXISTS (SELECT 1 FROM alc_api.tenko_offices WHERE tenant_id = $1 AND id = $3) \
+         AND NOT EXISTS (SELECT 1 FROM alc_api.tenko_record_locations \
+             WHERE tenant_id = $1 AND tenko_record_id = $2)";
+
+    /// その点呼の場所の登録の履歴 ($1 tenant_id / $2 tenko_record_id)。新しい順
+    pub const LOCATION_HISTORY: &str = "SELECT l.office_id, o.name, l.reason, l.previous_label, \
+         l.changed_by_name, l.created_at \
+         FROM alc_api.tenko_record_locations l \
+         LEFT JOIN alc_api.tenko_offices o ON o.tenant_id = l.tenant_id AND o.id = l.office_id \
+         WHERE l.tenant_id = $1 AND l.tenko_record_id = $2 \
+         ORDER BY l.created_at DESC, l.id DESC";
+
+    /// その日の手書き ($1 tenant_id / $2 work_date)。(行, 欄, 鍵) ごとの最新の 1 行
+    pub const ENTRIES: &str = "SELECT DISTINCT ON (row_key, slot, entry_key) \
+         row_key, slot, entry_key, content::text, reason, changed_by_name, created_at \
+         FROM alc_api.tenko_book_entries \
+         WHERE tenant_id = $1 AND work_date = $2 \
+         ORDER BY row_key, slot, entry_key, created_at DESC, id DESC";
+
+    /// 手書きを 1 行足す ($1 tenant_id / $2 work_date / $3 row_key / $4 slot / $5 entry_key / $6 content (JSON の文字列) /
+    /// $7 reason / $8 previous_label / $9 changed_by_user_id / $10 changed_by_name)
+    pub const ENTRY_INSERT: &str = "INSERT INTO alc_api.tenko_book_entries \
+         (tenant_id, work_date, row_key, slot, entry_key, content, reason, previous_label, \
+          changed_by_user_id, changed_by_name) \
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10) \
+         RETURNING created_at";
+
+    /// その欄の手書きの履歴 ($1 tenant_id / $2 work_date / $3 row_key / $4 slot / $5 entry_key)。新しい順
+    pub const ENTRY_HISTORY: &str =
+        "SELECT content::text, reason, previous_label, changed_by_name, \
+         created_at FROM alc_api.tenko_book_entries \
+         WHERE tenant_id = $1 AND work_date = $2 AND row_key = $3 AND slot = $4 AND entry_key = $5 \
+         ORDER BY created_at DESC, id DESC";
 
     /// その日のデジタコの運行 ($1 tenant_id / $2 日付)。営業所は dtako_offices.office_cd に引き直す
     pub const OPERATIONS: &str = "SELECT o.driver_id, o.vehicle_id, d.office_cd, d.office_name, \
@@ -247,6 +408,9 @@ impl TxOutput for DbVehicleBook {}
 impl TxOutput for SourcesData {}
 impl TxOutput for TenkoRecordRef {}
 impl TxOutput for TenkoLinkHistory {}
+impl TxOutput for LocationCandidate {}
+impl TxOutput for LocationHistory {}
+impl TxOutput for EntryHistory {}
 
 /// 足した行の created_at (transaction の外へ持ち出す印。kit の版によっては DateTime に TxOutput が無い)
 struct Created(DateTime<Utc>);
@@ -358,6 +522,7 @@ async fn read_book(
                 systolic: r.get(14),
                 diastolic: r.get(15),
                 location: r.get(16),
+                registered_location: r.get(20),
                 device_offices: r
                     .get::<_, Vec<Uuid>>(18)
                     .into_iter()
@@ -425,8 +590,28 @@ impl Store for PgStore {
                     let links = tx
                         .query_typed(sql::LINKS, &[(&tenant_id, Type::UUID), (&date, Type::DATE)])
                         .await?;
+                    let entries = tx
+                        .query_typed(
+                            sql::ENTRIES,
+                            &[(&tenant_id, Type::UUID), (&date, Type::DATE)],
+                        )
+                        .await?;
                     Ok(DbVehicleBook {
                         book,
+                        entries: entries
+                            .iter()
+                            .filter_map(|r| {
+                                Some(BookEntry {
+                                    row_key: r.get(0),
+                                    slot: EntrySlot::parse(r.get(1))?,
+                                    entry_key: r.get(2),
+                                    content: json(r.get(3)),
+                                    reason: r.get(4),
+                                    changed_by_name: r.get(5),
+                                    created_at: r.get(6),
+                                })
+                            })
+                            .collect(),
                         links: links
                             .iter()
                             .filter_map(|r| {
@@ -639,6 +824,217 @@ impl Store for PgStore {
             .map_err(|_| StoreError)
         })
     }
+
+    fn add_location(
+        &self,
+        tenant_id: Uuid,
+        l: NewLocation,
+    ) -> BoxFuture<'_, Result<Option<DateTime<Utc>>, StoreError>> {
+        Box::pin(async move {
+            let mut pg = self.0.lock().await;
+            pg.tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move {
+                    let row = tx
+                        .query_typed_opt(sql::LOCATION_INSERT, &location_params(&tenant_id, &l))
+                        .await?;
+                    Ok(row.map(|r| Created(r.get(0))))
+                })
+            })
+            .await
+            .map(|c| c.map(|Created(t)| t))
+            .map_err(|_| StoreError)
+        })
+    }
+
+    fn location_candidates(
+        &self,
+        tenant_id: Uuid,
+        date: NaiveDate,
+    ) -> BoxFuture<'_, Result<Vec<LocationCandidate>, StoreError>> {
+        Box::pin(async move {
+            let mut pg = self.0.lock().await;
+            pg.tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move {
+                    let (from, to) = jst_day_range(date);
+                    let rows = tx
+                        .query_typed(
+                            sql::LOCATION_CANDIDATES,
+                            &[
+                                (&tenant_id, Type::UUID),
+                                (&from, Type::TIMESTAMPTZ),
+                                (&to, Type::TIMESTAMPTZ),
+                            ],
+                        )
+                        .await?;
+                    Ok(rows
+                        .iter()
+                        .map(|r| LocationCandidate {
+                            tenko_record_id: r.get(0),
+                            location: r.get(1),
+                            registered: r.get(2),
+                            device_offices: r.get(3),
+                        })
+                        .collect())
+                })
+            })
+            .await
+            .map_err(|_| StoreError)
+        })
+    }
+
+    fn add_locations(
+        &self,
+        tenant_id: Uuid,
+        locs: Vec<NewLocation>,
+    ) -> BoxFuture<'_, Result<u64, StoreError>> {
+        Box::pin(async move {
+            let mut pg = self.0.lock().await;
+            pg.tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move {
+                    let mut n = 0;
+                    for l in &locs {
+                        n += tx
+                            .execute_typed(
+                                sql::LOCATION_BULK_INSERT,
+                                &location_params(&tenant_id, l),
+                            )
+                            .await?;
+                    }
+                    Ok(n)
+                })
+            })
+            .await
+            .map_err(|_| StoreError)
+        })
+    }
+
+    fn tenko_locations(
+        &self,
+        tenant_id: Uuid,
+        tenko_record_id: Uuid,
+    ) -> BoxFuture<'_, Result<Vec<LocationHistory>, StoreError>> {
+        Box::pin(async move {
+            let mut pg = self.0.lock().await;
+            pg.tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move {
+                    let rows = tx
+                        .query_typed(
+                            sql::LOCATION_HISTORY,
+                            &[(&tenant_id, Type::UUID), (&tenko_record_id, Type::UUID)],
+                        )
+                        .await?;
+                    Ok(rows
+                        .iter()
+                        .map(|r| LocationHistory {
+                            office_id: r.get(0),
+                            office_name: r.get(1),
+                            reason: r.get(2),
+                            previous_label: r.get(3),
+                            changed_by_name: r.get(4),
+                            created_at: r.get(5),
+                        })
+                        .collect())
+                })
+            })
+            .await
+            .map_err(|_| StoreError)
+        })
+    }
+
+    fn add_entry(
+        &self,
+        tenant_id: Uuid,
+        e: NewEntry,
+    ) -> BoxFuture<'_, Result<DateTime<Utc>, StoreError>> {
+        Box::pin(async move {
+            let mut pg = self.0.lock().await;
+            pg.tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move {
+                    let slot = e.slot.as_str();
+                    let content = e.content.as_ref().map(|v| v.to_string());
+                    let row = tx
+                        .query_typed_one(
+                            sql::ENTRY_INSERT,
+                            &[
+                                (&tenant_id, Type::UUID),
+                                (&e.work_date, Type::DATE),
+                                (&e.row_key, Type::TEXT),
+                                (&slot, Type::TEXT),
+                                (&e.entry_key, Type::TEXT),
+                                (&content, Type::TEXT),
+                                (&e.reason, Type::TEXT),
+                                (&e.previous_label, Type::TEXT),
+                                (&e.changed_by_user_id, Type::UUID),
+                                (&e.changed_by_name, Type::TEXT),
+                            ],
+                        )
+                        .await?;
+                    Ok(Created(row.get(0)))
+                })
+            })
+            .await
+            .map(|Created(t)| t)
+            .map_err(|_| StoreError)
+        })
+    }
+
+    fn entries(
+        &self,
+        tenant_id: Uuid,
+        date: NaiveDate,
+        row_key: String,
+        slot: EntrySlot,
+        entry_key: String,
+    ) -> BoxFuture<'_, Result<Vec<EntryHistory>, StoreError>> {
+        Box::pin(async move {
+            let mut pg = self.0.lock().await;
+            pg.tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move {
+                    let slot = slot.as_str();
+                    let rows = tx
+                        .query_typed(
+                            sql::ENTRY_HISTORY,
+                            &[
+                                (&tenant_id, Type::UUID),
+                                (&date, Type::DATE),
+                                (&row_key, Type::TEXT),
+                                (&slot, Type::TEXT),
+                                (&entry_key, Type::TEXT),
+                            ],
+                        )
+                        .await?;
+                    Ok(rows
+                        .iter()
+                        .map(|r| EntryHistory {
+                            content: json(r.get(0)),
+                            reason: r.get(1),
+                            previous_label: r.get(2),
+                            changed_by_name: r.get(3),
+                            created_at: r.get(4),
+                        })
+                        .collect())
+                })
+            })
+            .await
+            .map_err(|_| StoreError)
+        })
+    }
+}
+
+/// LOCATION_INSERT・LOCATION_BULK_INSERT の引数
+fn location_params<'a>(
+    tenant_id: &'a Uuid,
+    l: &'a NewLocation,
+) -> [(&'a (dyn tokio_postgres::types::ToSql + Sync), Type); 7] {
+    [
+        (tenant_id, Type::UUID),
+        (&l.tenko_record_id, Type::UUID),
+        (&l.office_id, Type::UUID),
+        (&l.reason, Type::TEXT),
+        (&l.previous_label, Type::TEXT),
+        (&l.changed_by_user_id, Type::UUID),
+        (&l.changed_by_name, Type::TEXT),
+    ]
 }
 
 /// DB に繋がない口 (health) で state を埋めるための [`Store`]。どの読み書きも失敗する
@@ -697,6 +1093,53 @@ impl Store for NoStore {
         _: String,
         _: Uuid,
     ) -> BoxFuture<'_, Result<Vec<TenkoLinkHistory>, StoreError>> {
+        Box::pin(async { Err(StoreError) })
+    }
+
+    fn add_location(
+        &self,
+        _: Uuid,
+        _: NewLocation,
+    ) -> BoxFuture<'_, Result<Option<DateTime<Utc>>, StoreError>> {
+        Box::pin(async { Err(StoreError) })
+    }
+
+    fn location_candidates(
+        &self,
+        _: Uuid,
+        _: NaiveDate,
+    ) -> BoxFuture<'_, Result<Vec<LocationCandidate>, StoreError>> {
+        Box::pin(async { Err(StoreError) })
+    }
+
+    fn add_locations(
+        &self,
+        _: Uuid,
+        _: Vec<NewLocation>,
+    ) -> BoxFuture<'_, Result<u64, StoreError>> {
+        Box::pin(async { Err(StoreError) })
+    }
+
+    fn tenko_locations(
+        &self,
+        _: Uuid,
+        _: Uuid,
+    ) -> BoxFuture<'_, Result<Vec<LocationHistory>, StoreError>> {
+        Box::pin(async { Err(StoreError) })
+    }
+
+    fn add_entry(&self, _: Uuid, _: NewEntry) -> BoxFuture<'_, Result<DateTime<Utc>, StoreError>> {
+        Box::pin(async { Err(StoreError) })
+    }
+
+    fn entries(
+        &self,
+        _: Uuid,
+        _: NaiveDate,
+        _: String,
+        _: EntrySlot,
+        _: String,
+    ) -> BoxFuture<'_, Result<Vec<EntryHistory>, StoreError>> {
         Box::pin(async { Err(StoreError) })
     }
 }

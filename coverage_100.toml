@@ -12,7 +12,7 @@
 [[files]]
 path = "crates/tenko-book/src/auth.rs"
 
-# 口 (health・me・book・vehicle-book・office-sources と、認可の 401・書き込みの 403・入力の 400)
+# 口 (health・me・book・vehicle-book・office-sources・tenko-links・tenko-locations・entries と、認可の 401・書き込みの 403・入力の 400)
 [[files]]
 path = "crates/tenko-book/src/routes.rs"
 
@@ -23,6 +23,10 @@ path = "crates/tenko-book/src/book.rs"
 # 車両の点呼簿の組み立て (純関数。車両の営業所・乗務員の行・一番星の明細の結び方・未確定の理由)
 [[files]]
 path = "crates/tenko-book/src/vehicle_book.rs"
+
+# 手書きの content の検査と、行ごとの効いている手書き (純関数)
+[[files]]
+path = "crates/tenko-book/src/entry.rs"
 
 # 一番星の応答の解釈 (3 本とも届いたときだけ使う・上限件数なら truncated)
 [[files]]
