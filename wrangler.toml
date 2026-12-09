@@ -47,6 +47,22 @@ id = "6bdf446634034f989d4e094d5510b162"
 binding = "ICHIBAN_DB"
 service = "ichibanboshi-ichiban"
 
+# 定時実行 (src/lib.rs の scheduled):
+# - "0 22 * * *" 毎朝の点呼簿のメール (crates/tenko-book の morning_mail)。毎日 22:00 UTC = 07:00 日本時間に、昨日の点呼簿を送る
+# triggers は env に継承されるので、env.staging / env.local では crons = [] で止める (scripts/check-exposure.sh が検査する)
+[triggers]
+crons = ["0 22 * * *"]
+
+# 毎朝の点呼簿のメールの送信 (Cloudflare Email Sending。src/mail.rs)。destination_address は書かない
+# (書くと 1 人にしか送れない。ippoan/alc-tenko-worker の点呼の異常のメールと同じ)。
+# binding は env に継承されないので、staging・local は下で別に書く
+[[send_email]]
+name = "BOOK_EMAIL"
+
+# 差出人 (ippoan/alc-tenko-worker と同じ)。env に継承されないので staging・local は下で別に書く
+[vars]
+NOTIFY_EMAIL_FROM = "alc-alert@ippoan.org"
+
 # staging: DB は別 Worker alc-staging-db-staging (ippoan/alc-staging-db) の Durable Object StagingDb の中の PGlite
 # (binding STAGING_DB。src/db.rs)。Hyperdrive は通さない。
 [env.staging]
@@ -71,9 +87,30 @@ binding = "CF_VERSION_METADATA"
 [env.staging.placement]
 region = "aws:ap-northeast-3"
 
+# 毎朝のメールは本番だけ (トップレベルの triggers を継承させない)
+[env.staging.triggers]
+crons = []
+
+# 毎朝のメールの送信。トップレベルと同じ binding と差出人 (destination_address は書かない。mail-preview は送らない)
+[[env.staging.send_email]]
+name = "BOOK_EMAIL"
+
+[env.staging.vars]
+NOTIFY_EMAIL_FROM = "alc-alert@ippoan.org"
+
 # ローカル (`wrangler dev --env local`) 専用。deploy しない。
 # binding を持たない (binding は env に継承されない) ので、src/db.rs は文字列 DATABASE_URL の段で繋ぐ
 [env.local]
 name = "rust-tenko-book-worker-local"
 workers_dev = false
 preview_urls = false
+
+# 毎朝のメールは本番だけ (トップレベルの triggers を継承させない)
+[env.local.triggers]
+crons = []
+
+[[env.local.send_email]]
+name = "BOOK_EMAIL"
+
+[env.local.vars]
+NOTIFY_EMAIL_FROM = "alc-alert@ippoan.org"

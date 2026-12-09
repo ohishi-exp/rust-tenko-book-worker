@@ -12,7 +12,7 @@
 [[files]]
 path = "crates/tenko-book/src/auth.rs"
 
-# 口 (health・me・book・vehicle-book・office-sources・tenko-links・tenko-locations・entries と、認可の 401・書き込みの 403・入力の 400)
+# 口 (health・me・book・vehicle-book・office-sources・tenko-links・tenko-locations・entries・mail-preview と、認可の 401・書き込みの 403・入力の 400)
 [[files]]
 path = "crates/tenko-book/src/routes.rs"
 
@@ -35,3 +35,11 @@ path = "crates/tenko-book/src/ichiban.rs"
 # 電子車検証の登録年月日の照合 (純関数。元号の変換・番号の正規化・最も古い登録日・登録日前は出さない)
 [[files]]
 path = "crates/tenko-book/src/carins.rs"
+
+# 毎朝のメールの件名と HTML (純関数。列・方法の文字・空欄の目立たせ・手書き優先・(借)・伝達事項・所属未確定・エスケープ)
+[[files]]
+path = "crates/tenko-book/src/book_mail.rs"
+
+# 毎朝のメールの流れ (送る会社の列挙 → 宛先 → 点呼簿 → 1 人 1 通。DB と送り手は偽物を差す)
+[[files]]
+path = "crates/tenko-book/src/morning_mail.rs"

@@ -22,6 +22,8 @@
 #     届くので、トップレベル (本番) にだけ置く (staging に置かない)
 #   - env 配下 (env.staging を含む) の services は、service 名が `-staging` で終わるものだけ
 #     (本番の Worker (auth-worker 等) を staging から呼ばない)
+#   - トップレベルに triggers の crons があれば、どの env も crons = [] で止めている (毎朝のメールは本番だけ)
+#   - send_email の binding に宛先 (destination_address / allowed_destination_addresses) を書かない
 # 違えば exit 1。CI で毎回走らせる。陰性対照は scripts/check-exposure-test.sh。
 #
 #   bash scripts/check-exposure.sh [wrangler.toml]
@@ -101,6 +103,19 @@ for name, e in envs.items():
     for s in e.get("services", []):
         if not str(s.get("service", "")).endswith("-staging"):
             err(f"env.{name} の services が -staging でない service を指している (本番の Worker へ届く)")
+
+# 定時実行 (毎朝の点呼簿のメール) は本番だけ。triggers は env に継承されるので、トップレベルに crons があれば
+# どの env も crons = [] で止めていること (staging が staging の DB でメールを送らない・二重に送らない)
+if cfg.get("triggers", {}).get("crons"):
+    for name, e in envs.items():
+        if e.get("triggers", {}).get("crons") != []:
+            err(f"env.{name} が triggers を crons = [] で止めていない (トップレベルの定時実行を継承する。本番だけにする)")
+
+# メールの送信の binding に destination_address を書かない (書くと宛先が 1 人に固定される。宛先は notify のグループで決める)
+for scope, table in [("トップレベル", cfg)] + [(f"env.{n}", e) for n, e in envs.items()]:
+    for b in table.get("send_email", []):
+        if "destination_address" in b or "allowed_destination_addresses" in b:
+            err(f"{scope} の send_email に宛先が書かれている (宛先は notify のグループ「点呼簿」で決める)")
 
 if errors:
     sys.exit(1)

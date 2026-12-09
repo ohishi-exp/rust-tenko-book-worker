@@ -22,6 +22,7 @@ use crate::book::{
 };
 use crate::carins::grant_date;
 use crate::entry::{BookEntry, EntrySlot};
+use crate::morning_mail::MAIL_GROUP;
 use crate::vehicle_book::{running_range, DbVehicleBook, DtakoVehicle, LinkKind, TenkoLink};
 
 /// DB の失敗。中身は持たない (応答・ログに生のエラー文を出さない)
@@ -122,7 +123,14 @@ pub struct TenkoRecordRef {
     pub recorded_at: DateTime<Utc>,
 }
 
-/// 口が使う DB の読み書き
+/// 毎朝のメールの宛先 (グループが在るか, 使える email (昇順・重複なし))
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Recipients {
+    pub group_exists: bool,
+    pub emails: Vec<String>,
+}
+
+/// 口と毎朝のメールが使う DB の読み書き
 pub trait Store: Send + Sync {
     /// その日 (JST) の点呼簿の材料
     fn book(&self, tenant_id: Uuid, date: NaiveDate) -> BoxFuture<'_, Result<DbBook, StoreError>>;
@@ -203,9 +211,27 @@ pub trait Store: Send + Sync {
         slot: EntrySlot,
         entry_key: String,
     ) -> BoxFuture<'_, Result<Vec<EntryHistory>, StoreError>>;
+    /// 毎朝のメールを送る会社 (notify のグループ「点呼簿」に宛先がある会社。全テナントの横断)
+    fn mail_tenants(&self) -> BoxFuture<'_, Result<Vec<Uuid>, StoreError>>;
+    /// その会社のグループ「点呼簿」([`crate::morning_mail::MAIL_GROUP`]) の宛先
+    fn mail_recipients(&self, tenant_id: Uuid) -> BoxFuture<'_, Result<Recipients, StoreError>>;
 }
 
 pub mod sql {
+    /// 毎朝のメールを送る会社 (SECURITY DEFINER の関数、alc-migrations 237。nil のテナントの transaction で呼ぶ)
+    pub const MAIL_TENANTS: &str = "SELECT t FROM alc_api.list_tenko_book_mail_tenants() AS t";
+
+    /// 宛先 (ippoan/alc-tenko-worker の mail.rs の `RECIPIENTS` の写し)。グループ → (LEFT JOIN) メンバー → 宛先。
+    /// グループが在ってメンバーが 0 でもグループの行は 1 行返る (email は NULL)。グループが無ければ 0 行 —
+    /// 設定漏れと「メンバー 0」を見分けるため。使えない宛先 (`enabled` でない・email が NULL) は JOIN の条件で落とす。
+    /// $1 グループの名前 / $2 tenant_id → email
+    pub const RECIPIENTS: &str = "SELECT r.email \
+         FROM alc_api.notify_groups g \
+         LEFT JOIN alc_api.notify_recipient_groups m ON m.group_id = g.id \
+         LEFT JOIN alc_api.notify_recipients r ON r.id = m.recipient_id \
+             AND r.tenant_id = $2 AND r.enabled AND r.email IS NOT NULL \
+         WHERE g.name = $1 AND g.tenant_id = $2";
+
     /// 点呼の記録 ($1 tenant_id / $2 以上 / $3 未満)。点呼者は 責任者名 → 判定者 (記録に紐づく判定の表の最新の行。
     /// 無ければセッションの判定者) の順 (alc-tenko-worker の records.rs の LATERAL と同じ取り方)。
     /// 最後の 2 列は場所が空 (NULL か空白だけ) の記録だけ、その点呼のセッションの測定の端末 (measurements.device_id) が
@@ -418,6 +444,7 @@ impl TxOutput for TenkoLinkHistory {}
 impl TxOutput for LocationCandidate {}
 impl TxOutput for LocationHistory {}
 impl TxOutput for EntryHistory {}
+impl TxOutput for Recipients {}
 
 /// 足した行の created_at (transaction の外へ持ち出す印。kit の版によっては DateTime に TxOutput が無い)
 struct Created(DateTime<Utc>);
@@ -1033,6 +1060,50 @@ impl Store for PgStore {
             .map_err(|_| StoreError)
         })
     }
+
+    fn mail_tenants(&self) -> BoxFuture<'_, Result<Vec<Uuid>, StoreError>> {
+        Box::pin(async move {
+            let mut pg = self.0.lock().await;
+            pg.tenant_tx(Uuid::nil(), |tx| {
+                Box::pin(async move {
+                    let rows = tx.query_typed(sql::MAIL_TENANTS, &[]).await?;
+                    Ok(rows.iter().map(|r| r.get::<_, Uuid>(0)).collect())
+                })
+            })
+            .await
+            .map_err(|_| StoreError)
+        })
+    }
+
+    fn mail_recipients(&self, tenant_id: Uuid) -> BoxFuture<'_, Result<Recipients, StoreError>> {
+        Box::pin(async move {
+            let mut pg = self.0.lock().await;
+            pg.tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move {
+                    let rows = tx
+                        .query_typed(
+                            sql::RECIPIENTS,
+                            &[(&MAIL_GROUP, Type::TEXT), (&tenant_id, Type::UUID)],
+                        )
+                        .await?;
+                    let mut emails: Vec<String> = rows
+                        .iter()
+                        .filter_map(|r| r.get::<_, Option<String>>(0))
+                        .filter(|e| !e.trim().is_empty())
+                        .collect();
+                    // 同じ email の宛先が 2 つ在っても 1 通
+                    emails.sort();
+                    emails.dedup();
+                    Ok(Recipients {
+                        group_exists: !rows.is_empty(),
+                        emails,
+                    })
+                })
+            })
+            .await
+            .map_err(|_| StoreError)
+        })
+    }
 }
 
 /// LOCATION_INSERT・LOCATION_BULK_INSERT の引数
@@ -1154,6 +1225,14 @@ impl Store for NoStore {
         _: EntrySlot,
         _: String,
     ) -> BoxFuture<'_, Result<Vec<EntryHistory>, StoreError>> {
+        Box::pin(async { Err(StoreError) })
+    }
+
+    fn mail_tenants(&self) -> BoxFuture<'_, Result<Vec<Uuid>, StoreError>> {
+        Box::pin(async { Err(StoreError) })
+    }
+
+    fn mail_recipients(&self, _: Uuid) -> BoxFuture<'_, Result<Recipients, StoreError>> {
         Box::pin(async { Err(StoreError) })
     }
 }
