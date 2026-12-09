@@ -10,8 +10,12 @@
 //! - `GET /api/tenko-book/office-sources` — 対応表の登録画面の材料 (営業所・一番星の部門・デジタコの営業所・対応表)
 //! - `PUT /api/tenko-book/office-sources/{source}/{code}` body `{office_id}` — 対応表の upsert
 //! - `DELETE /api/tenko-book/office-sources/{source}/{code}` — 対応表の 1 行を消す (無くても 204)
+//! - `POST /api/tenko-book/tenko-links` body `{work_date, unko_no, employee_id, kind, tenko_record_id, reason,
+//!   previous_label, changed_by_name}` — 空欄の乗務前・乗務後に別の運行の点呼を手で借りる (1 行足すだけ。
+//!   `tenko_record_id: null` は借りるのをやめる)。201 で足した行
+//! - `GET /api/tenko-book/tenko-links?date=YYYY-MM-DD&unko_no=…&employee_id=…` — その行の履歴 (新しい順)
 //!
-//! 対応表の書き込みは role が admin か manager のときだけ (それ以外 403)。読みは認可の内側の誰でも。
+//! 対応表と手で借りる点呼の書き込みは role が admin か manager のときだけ (それ以外 403)。読みは認可の内側の誰でも。
 //! 応答とログには固定の語だけを出す (識別子・入力値・生のエラー文を出さない)。
 //!
 //! 新しい口は認可の内側 (`tenant_router`) に足す。
@@ -31,10 +35,10 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::auth::require_auth_user;
-use crate::book::{self, is_source, Source};
+use crate::book::{self, is_source, jst_day_range, Source};
 use crate::ichiban::{self, IchibanApi};
-use crate::pg::Store;
-use crate::vehicle_book;
+use crate::pg::{NewTenkoLink, Store};
+use crate::vehicle_book::{self, LinkKind};
 
 /// 認可の外に置く唯一の口 (worker はこの path だけ DB に繋がない)
 pub const HEALTH_PATH: &str = "/api/tenko-book/health";
@@ -73,6 +77,7 @@ fn tenant_router() -> Router<BookState> {
             "/tenko-book/office-sources/{source}/{code}",
             put(put_source).delete(delete_source),
         )
+        .route("/tenko-book/tenko-links", get(get_links).post(post_link))
         .route_layer(middleware::from_fn(require_auth_user))
         .layer(middleware::from_fn(require_tenant_header))
 }
@@ -86,7 +91,7 @@ fn internal(state: &BookState, what: &str) -> Response {
     error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
 }
 
-/// 対応表を書ける人 (role が admin か manager)
+/// 対応表・手で借りる点呼を書ける人 (role が admin か manager)
 fn can_write(user: &AuthUser) -> bool {
     matches!(user.role.as_str(), "admin" | "manager")
 }
@@ -243,16 +248,134 @@ async fn delete_source(
     }
 }
 
+#[derive(Deserialize)]
+struct LinkBody {
+    work_date: NaiveDate,
+    unko_no: String,
+    employee_id: Uuid,
+    kind: String,
+    tenko_record_id: Option<Uuid>,
+    reason: String,
+    previous_label: String,
+    changed_by_name: String,
+}
+
+/// 前後の空白を除いて空でなければその文字列
+fn non_empty(s: &str) -> Option<String> {
+    Some(s.trim()).filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+/// body を確かめて足す行にする (DB を見ない検査だけ)
+fn new_link(b: LinkBody, user: &AuthUser) -> Result<NewTenkoLink, &'static str> {
+    let kind = LinkKind::parse(&b.kind).ok_or("invalid_kind")?;
+    let unko_no = non_empty(&b.unko_no).ok_or("invalid_unko_no")?;
+    let reason = non_empty(&b.reason).ok_or("invalid_reason")?;
+    let changed_by_name = non_empty(&b.changed_by_name).ok_or("invalid_changed_by_name")?;
+    Ok(NewTenkoLink {
+        work_date: b.work_date,
+        unko_no,
+        employee_id: b.employee_id,
+        kind,
+        tenko_record_id: b.tenko_record_id,
+        reason,
+        previous_label: b.previous_label,
+        changed_by_user_id: user.user_id,
+        changed_by_name,
+    })
+}
+
+async fn post_link(
+    State(state): State<BookState>,
+    Extension(user): Extension<AuthUser>,
+    body: Result<Json<LinkBody>, JsonRejection>,
+) -> Response {
+    if !can_write(&user) {
+        return error(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let Ok(Json(body)) = body else {
+        return error(StatusCode::BAD_REQUEST, "invalid_body");
+    };
+    let link = match new_link(body, &user) {
+        Ok(l) => l,
+        Err(code) => return error(StatusCode::BAD_REQUEST, code),
+    };
+    // 借りる点呼: テナントの点呼で、乗務員が同じで、その日 (JST) のもの
+    if let Some(id) = link.tenko_record_id {
+        let rec = match state.store.tenko_record(user.tenant_id, id).await {
+            Ok(Some(r)) => r,
+            Ok(None) => return error(StatusCode::BAD_REQUEST, "invalid_tenko_record"),
+            Err(_) => return internal(&state, "tenko-links: db"),
+        };
+        if rec.employee_id != link.employee_id {
+            return error(StatusCode::BAD_REQUEST, "employee_mismatch");
+        }
+        let (from, to) = jst_day_range(link.work_date);
+        if rec.recorded_at < from || rec.recorded_at >= to {
+            return error(StatusCode::BAD_REQUEST, "date_mismatch");
+        }
+    }
+    match state
+        .store
+        .add_tenko_link(user.tenant_id, link.clone())
+        .await
+    {
+        Ok(Some(created_at)) => {
+            let mut v = serde_json::to_value(&link).unwrap_or_default();
+            v["created_at"] = json!(created_at);
+            (StatusCode::CREATED, Json(v)).into_response()
+        }
+        Ok(None) => error(StatusCode::BAD_REQUEST, "invalid_employee"),
+        Err(_) => internal(&state, "tenko-links: db"),
+    }
+}
+
+#[derive(Deserialize)]
+struct LinksQuery {
+    date: Option<String>,
+    unko_no: Option<String>,
+    employee_id: Option<Uuid>,
+}
+
+async fn get_links(
+    State(state): State<BookState>,
+    Extension(user): Extension<AuthUser>,
+    query: Result<Query<LinksQuery>, QueryRejection>,
+) -> Response {
+    let Ok(Query(q)) = query else {
+        return error(StatusCode::BAD_REQUEST, "invalid_query");
+    };
+    let Some(date) = q
+        .date
+        .and_then(|d| NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok())
+    else {
+        return error(StatusCode::BAD_REQUEST, "invalid_date");
+    };
+    let (Some(unko_no), Some(employee_id)) =
+        (q.unko_no.as_deref().and_then(non_empty), q.employee_id)
+    else {
+        return error(StatusCode::BAD_REQUEST, "invalid_query");
+    };
+    match state
+        .store
+        .tenko_links(user.tenant_id, date, unko_no, employee_id)
+        .await
+    {
+        Ok(links) => Json(json!({ "links": links })).into_response(),
+        Err(_) => internal(&state, "tenko-links: db"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::book::DtakoOp;
     use crate::book::{DbBook, Employee, Office, TenkoRec};
     use crate::ichiban::tests::{fake, FakeIchiban};
-    use crate::pg::{SourcesData, StoreError};
+    use crate::pg::{SourcesData, StoreError, TenkoLinkHistory, TenkoRecordRef};
     use crate::vehicle_book::{DbVehicleBook, DtakoVehicle};
     use axum::body::{to_bytes, Body};
     use axum::http::Request;
+    use chrono::{DateTime, Utc};
     use futures_util::future::BoxFuture;
     use std::sync::Mutex;
     use tower::ServiceExt;
@@ -268,6 +391,9 @@ mod tests {
         sources: Result<SourcesData, StoreError>,
         put: Result<bool, StoreError>,
         delete: Result<(), StoreError>,
+        tenko_record: Result<Option<TenkoRecordRef>, StoreError>,
+        add_link: Result<Option<DateTime<Utc>>, StoreError>,
+        links: Result<Vec<TenkoLinkHistory>, StoreError>,
         calls: Mutex<Vec<String>>,
     }
 
@@ -275,6 +401,7 @@ mod tests {
         fn ok() -> Self {
             let book = DbBook {
                 records: vec![TenkoRec {
+                    id: Uuid::from_u128(700),
                     employee_id: Uuid::from_u128(1),
                     tenko_type: "pre_operation".into(),
                     recorded_at: "2026-12-06T22:00:00Z".parse().unwrap(),
@@ -315,6 +442,7 @@ mod tests {
                     vehicle_name: "車40".into(),
                     office_cd: Some("1".into()),
                 }],
+                links: vec![],
             };
             vehicle_book.book.operations = vec![DtakoOp {
                 driver_id: Uuid::from_u128(1),
@@ -350,6 +478,21 @@ mod tests {
                 }),
                 put: Ok(true),
                 delete: Ok(()),
+                // 佐藤の 12/07 (JST) 07:00 の点呼
+                tenko_record: Ok(Some(TenkoRecordRef {
+                    employee_id: Uuid::from_u128(1),
+                    recorded_at: "2026-12-06T22:00:00Z".parse().unwrap(),
+                })),
+                add_link: Ok(Some("2026-12-09T01:02:03Z".parse().unwrap())),
+                links: Ok(vec![TenkoLinkHistory {
+                    kind: "pre".into(),
+                    tenko_record_id: Some(Uuid::from_u128(700)),
+                    recorded_at: Some("2026-12-06T22:00:00Z".parse().unwrap()),
+                    reason: "中継".into(),
+                    previous_label: "空欄".into(),
+                    changed_by_name: "管理者甲".into(),
+                    created_at: "2026-12-09T01:02:03Z".parse().unwrap(),
+                }]),
                 calls: Mutex::new(vec![]),
             }
         }
@@ -361,6 +504,9 @@ mod tests {
                 sources: Err(StoreError),
                 put: Err(StoreError),
                 delete: Err(StoreError),
+                tenko_record: Err(StoreError),
+                add_link: Err(StoreError),
+                links: Err(StoreError),
                 calls: Mutex::new(vec![]),
             }
         }
@@ -407,6 +553,41 @@ mod tests {
         ) -> BoxFuture<'_, Result<(), StoreError>> {
             self.call(format!("delete {t} {source} {code}"));
             let r = self.delete;
+            Box::pin(async move { r })
+        }
+
+        fn tenko_record(
+            &self,
+            t: Uuid,
+            id: Uuid,
+        ) -> BoxFuture<'_, Result<Option<TenkoRecordRef>, StoreError>> {
+            self.call(format!("tenko_record {t} {id}"));
+            let r = self.tenko_record;
+            Box::pin(async move { r })
+        }
+
+        fn add_tenko_link(
+            &self,
+            t: Uuid,
+            l: NewTenkoLink,
+        ) -> BoxFuture<'_, Result<Option<DateTime<Utc>>, StoreError>> {
+            self.call(format!(
+                "add_link {t} {}",
+                serde_json::to_value(&l).unwrap()
+            ));
+            let r = self.add_link;
+            Box::pin(async move { r })
+        }
+
+        fn tenko_links(
+            &self,
+            t: Uuid,
+            d: NaiveDate,
+            unko_no: String,
+            employee_id: Uuid,
+        ) -> BoxFuture<'_, Result<Vec<TenkoLinkHistory>, StoreError>> {
+            self.call(format!("links {t} {d} {unko_no} {employee_id}"));
+            let r = self.links.clone();
             Box::pin(async move { r })
         }
     }
@@ -533,6 +714,11 @@ mod tests {
             ("GET", "/api/tenko-book/vehicle-book?date=2026-12-07"),
             ("GET", "/api/tenko-book/office-sources"),
             ("DELETE", "/api/tenko-book/office-sources/dtako_office/1"),
+            (
+                "GET",
+                "/api/tenko-book/tenko-links?date=2026-12-07&unko_no=U1",
+            ),
+            ("POST", "/api/tenko-book/tenko-links"),
         ] {
             let (status, _) = h.call(method, path, &[("X-Tenant-ID", TENANT)], None).await;
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
@@ -930,5 +1116,235 @@ mod tests {
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(body, json!({ "error": "internal_error" }));
         assert_eq!(h.logs(), ["office-sources: db"]);
+    }
+
+    const EMP: &str = "00000000-0000-0000-0000-000000000001";
+    const REC: &str = "00000000-0000-0000-0000-0000000002bc";
+
+    /// 手で借りる点呼の body (`patch` で欄を上書き)
+    fn link_body(patch: Value) -> String {
+        let mut v = json!({
+            "work_date": "2026-12-07", "unko_no": " U1 ", "employee_id": EMP, "kind": "pre",
+            "tenko_record_id": REC, "reason": " 中継 ", "previous_label": "空欄",
+            "changed_by_name": " 管理者甲 ",
+        });
+        for (k, x) in patch.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        v.to_string()
+    }
+
+    const LINKS: &str = "/api/tenko-book/tenko-links";
+
+    #[tokio::test]
+    async fn post_link_adds_a_row_for_admin_and_manager() {
+        for role in ["admin", "manager"] {
+            let h = ok_harness();
+            let (status, resp) = h
+                .call(
+                    "POST",
+                    LINKS,
+                    &headers_as(role),
+                    Some(&link_body(json!({}))),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{role}");
+            let want = json!({
+                "work_date": "2026-12-07", "unko_no": "U1", "employee_id": EMP, "kind": "pre",
+                "tenko_record_id": REC, "reason": "中継", "previous_label": "空欄",
+                "changed_by_user_id": USER, "changed_by_name": "管理者甲",
+            });
+            let mut with_created = want.clone();
+            with_created["created_at"] = json!("2026-12-09T01:02:03Z");
+            assert_eq!(resp, with_created);
+            assert_eq!(
+                h.calls(),
+                [
+                    format!("tenko_record {TENANT} {REC}"),
+                    format!("add_link {TENANT} {want}"),
+                ]
+            );
+        }
+        // 点呼が null (借りるのをやめる) は点呼を見ない
+        let h = ok_harness();
+        let body = link_body(json!({ "tenko_record_id": null, "kind": "post" }));
+        let (status, resp) = h
+            .call("POST", LINKS, &headers_as("admin"), Some(&body))
+            .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(
+            (&resp["tenko_record_id"], &resp["kind"]),
+            (&Value::Null, &json!("post"))
+        );
+        assert_eq!(h.calls().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn post_link_rejects() {
+        let cases = [
+            (
+                user_headers(),
+                link_body(json!({})),
+                StatusCode::FORBIDDEN,
+                "forbidden",
+            ),
+            (
+                headers_as("admin"),
+                "{}".to_owned(),
+                StatusCode::BAD_REQUEST,
+                "invalid_body",
+            ),
+            (
+                headers_as("admin"),
+                link_body(json!({ "work_date": "2026-13-01" })),
+                StatusCode::BAD_REQUEST,
+                "invalid_body",
+            ),
+            (
+                headers_as("admin"),
+                link_body(json!({ "kind": "normal" })),
+                StatusCode::BAD_REQUEST,
+                "invalid_kind",
+            ),
+            (
+                headers_as("admin"),
+                link_body(json!({ "unko_no": " " })),
+                StatusCode::BAD_REQUEST,
+                "invalid_unko_no",
+            ),
+            (
+                headers_as("admin"),
+                link_body(json!({ "reason": "" })),
+                StatusCode::BAD_REQUEST,
+                "invalid_reason",
+            ),
+            (
+                headers_as("admin"),
+                link_body(json!({ "changed_by_name": "  " })),
+                StatusCode::BAD_REQUEST,
+                "invalid_changed_by_name",
+            ),
+        ];
+        let h = ok_harness();
+        for (headers, body, want, code) in cases {
+            let (status, resp) = h.call("POST", LINKS, &headers, Some(&body)).await;
+            assert_eq!(status, want, "{body}");
+            assert_eq!(resp, json!({ "error": code }));
+        }
+        assert!(h.calls().is_empty());
+
+        // 乗務員が違う・日が違う (点呼は 12/07 JST。12/06 の 23:59 JST 以前・12/08 00:00 JST 以後は別の日) → 400、足さない
+        for (patch, code) in [
+            (json!({ "employee_id": USER }), "employee_mismatch"),
+            (json!({ "work_date": "2026-12-06" }), "date_mismatch"),
+            (json!({ "work_date": "2026-12-08" }), "date_mismatch"),
+        ] {
+            let h = ok_harness();
+            let (status, resp) = h
+                .call("POST", LINKS, &headers_as("admin"), Some(&link_body(patch)))
+                .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(resp, json!({ "error": code }));
+            assert_eq!(h.calls(), [format!("tenko_record {TENANT} {REC}")]);
+        }
+
+        // テナントの点呼でない・社員がテナントに無い → 400 / DB の失敗 → 500
+        let mut no_rec = FakeStore::ok();
+        no_rec.tenko_record = Ok(None);
+        let mut no_emp = FakeStore::ok();
+        no_emp.add_link = Ok(None);
+        let null = link_body(json!({ "tenko_record_id": null }));
+        for (store, body, want, code) in [
+            (
+                no_rec,
+                link_body(json!({})),
+                StatusCode::BAD_REQUEST,
+                "invalid_tenko_record",
+            ),
+            (
+                no_emp,
+                link_body(json!({})),
+                StatusCode::BAD_REQUEST,
+                "invalid_employee",
+            ),
+            (
+                FakeStore::failing(),
+                link_body(json!({})),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+            ),
+            (
+                FakeStore::failing(),
+                null,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+            ),
+        ] {
+            let h = harness(store, None);
+            let (status, resp) = h
+                .call("POST", LINKS, &headers_as("manager"), Some(&body))
+                .await;
+            assert_eq!(status, want, "{code}");
+            assert_eq!(resp, json!({ "error": code }));
+            if want == StatusCode::INTERNAL_SERVER_ERROR {
+                assert_eq!(h.logs(), ["tenko-links: db"]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn get_links_lists_history() {
+        let h = ok_harness();
+        let path = format!("{LINKS}?date=2026-12-07&unko_no=U1&employee_id={EMP}");
+        let (status, body) = h.call("GET", &path, &user_headers(), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(h.calls(), [format!("links {TENANT} 2026-12-07 U1 {EMP}")]);
+        assert_eq!(
+            body,
+            json!({ "links": [{
+                "kind": "pre", "tenko_record_id": REC, "recorded_at": "2026-12-06T22:00:00Z",
+                "reason": "中継", "previous_label": "空欄", "changed_by_name": "管理者甲",
+                "created_at": "2026-12-09T01:02:03Z",
+            }] })
+        );
+
+        for (path, code) in [
+            (
+                format!("{LINKS}?unko_no=U1&employee_id={EMP}"),
+                "invalid_date",
+            ),
+            (
+                format!("{LINKS}?date=x&unko_no=U1&employee_id={EMP}"),
+                "invalid_date",
+            ),
+            (
+                format!("{LINKS}?date=2026-12-07&employee_id={EMP}"),
+                "invalid_query",
+            ),
+            (
+                format!("{LINKS}?date=2026-12-07&unko_no=%20&employee_id={EMP}"),
+                "invalid_query",
+            ),
+            (
+                format!("{LINKS}?date=2026-12-07&unko_no=U1"),
+                "invalid_query",
+            ),
+            (
+                format!("{LINKS}?date=2026-12-07&unko_no=U1&employee_id=x"),
+                "invalid_query",
+            ),
+        ] {
+            let h = ok_harness();
+            let (status, body) = h.call("GET", &path, &user_headers(), None).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+            assert_eq!(body, json!({ "error": code }));
+            assert!(h.calls().is_empty());
+        }
+
+        let h = harness(FakeStore::failing(), None);
+        let (status, body) = h.call("GET", &path, &user_headers(), None).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body, json!({ "error": "internal_error" }));
+        assert_eq!(h.logs(), ["tenko-links: db"]);
     }
 }
