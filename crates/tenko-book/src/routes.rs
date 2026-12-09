@@ -5,6 +5,8 @@
 //!   (front の雛形の疎通確認用)
 //! - `GET /api/tenko-book/book?date=YYYY-MM-DD` — その日 (JST) の点呼簿 (点呼の営業所ごとの表と所属未確定。`book::build`)。
 //!   一番星に届かなければ `ichiban.ok = false` で、点呼とデジタコだけで組み立てる (500 にしない)
+//! - `GET /api/tenko-book/vehicle-book?date=YYYY-MM-DD` — その日 (JST) の車両の点呼簿 (1 行 = 車両。営業所ごとの全車両と所属未確定。
+//!   `vehicle_book::build`)。一番星に届かないときの扱いは `/book` と同じ
 //! - `GET /api/tenko-book/office-sources` — 対応表の登録画面の材料 (営業所・一番星の部門・デジタコの営業所・対応表)
 //! - `PUT /api/tenko-book/office-sources/{source}/{code}` body `{office_id}` — 対応表の upsert
 //! - `DELETE /api/tenko-book/office-sources/{source}/{code}` — 対応表の 1 行を消す (無くても 204)
@@ -32,6 +34,7 @@ use crate::auth::require_auth_user;
 use crate::book::{self, is_source, Source};
 use crate::ichiban::{self, IchibanApi};
 use crate::pg::Store;
+use crate::vehicle_book;
 
 /// 認可の外に置く唯一の口 (worker はこの path だけ DB に繋がない)
 pub const HEALTH_PATH: &str = "/api/tenko-book/health";
@@ -64,6 +67,7 @@ fn tenant_router() -> Router<BookState> {
     Router::new()
         .route("/tenko-book/me", get(me))
         .route("/tenko-book/book", get(get_book))
+        .route("/tenko-book/vehicle-book", get(get_vehicle_book))
         .route("/tenko-book/office-sources", get(get_sources))
         .route(
             "/tenko-book/office-sources/{source}/{code}",
@@ -112,27 +116,53 @@ struct BookQuery {
     date: Option<String>,
 }
 
+/// `?date=YYYY-MM-DD` (無い・形が違えば `None`)
+fn query_date(query: Result<Query<BookQuery>, QueryRejection>) -> Option<NaiveDate> {
+    query
+        .ok()
+        .and_then(|Query(q)| q.date)
+        .and_then(|d| NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok())
+}
+
+/// 一番星の 3 本を読む。binding が在るのに届かなければ固定の語でログを出す
+async fn load_ichiban(state: &BookState, date: NaiveDate, log: &str) -> Option<book::Ichiban> {
+    let ichiban = ichiban::load(state.ichiban.as_deref(), date).await;
+    if ichiban.is_none() && state.ichiban.is_some() {
+        (state.log)(log);
+    }
+    ichiban
+}
+
 async fn get_book(
     State(state): State<BookState>,
     Extension(user): Extension<AuthUser>,
     query: Result<Query<BookQuery>, QueryRejection>,
 ) -> Response {
-    let Some(date) = query
-        .ok()
-        .and_then(|Query(q)| q.date)
-        .and_then(|d| NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok())
-    else {
+    let Some(date) = query_date(query) else {
         return error(StatusCode::BAD_REQUEST, "invalid_date");
     };
     let db = match state.store.book(user.tenant_id, date).await {
         Ok(db) => db,
         Err(_) => return internal(&state, "book: db"),
     };
-    let ichiban = ichiban::load(state.ichiban.as_deref(), date).await;
-    if ichiban.is_none() && state.ichiban.is_some() {
-        (state.log)("book: ichiban unavailable");
-    }
+    let ichiban = load_ichiban(&state, date, "book: ichiban unavailable").await;
     Json(book::build(date, &db, ichiban.as_ref())).into_response()
+}
+
+async fn get_vehicle_book(
+    State(state): State<BookState>,
+    Extension(user): Extension<AuthUser>,
+    query: Result<Query<BookQuery>, QueryRejection>,
+) -> Response {
+    let Some(date) = query_date(query) else {
+        return error(StatusCode::BAD_REQUEST, "invalid_date");
+    };
+    let db = match state.store.vehicle_book(user.tenant_id, date).await {
+        Ok(db) => db,
+        Err(_) => return internal(&state, "vehicle-book: db"),
+    };
+    let ichiban = load_ichiban(&state, date, "vehicle-book: ichiban unavailable").await;
+    Json(vehicle_book::build(date, &db, ichiban.as_ref())).into_response()
 }
 
 async fn get_sources(
@@ -216,9 +246,11 @@ async fn delete_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::book::DtakoOp;
     use crate::book::{DbBook, Employee, Office, TenkoRec};
     use crate::ichiban::tests::{fake, FakeIchiban};
     use crate::pg::{SourcesData, StoreError};
+    use crate::vehicle_book::{DbVehicleBook, DtakoVehicle};
     use axum::body::{to_bytes, Body};
     use axum::http::Request;
     use futures_util::future::BoxFuture;
@@ -232,6 +264,7 @@ mod tests {
     /// 偽物の DB。結果を差し、呼ばれた引数を記録する
     struct FakeStore {
         book: Result<DbBook, StoreError>,
+        vehicle_book: Result<DbVehicleBook, StoreError>,
         sources: Result<SourcesData, StoreError>,
         put: Result<bool, StoreError>,
         delete: Result<(), StoreError>,
@@ -240,30 +273,68 @@ mod tests {
 
     impl FakeStore {
         fn ok() -> Self {
+            let book = DbBook {
+                records: vec![TenkoRec {
+                    employee_id: Uuid::from_u128(1),
+                    tenko_type: "pre_operation".into(),
+                    recorded_at: "2026-12-06T22:00:00Z".parse().unwrap(),
+                    tenko_method: "対面点呼".into(),
+                    alcohol_result: None,
+                    alcohol_value: None,
+                    manager_name: None,
+                    self_declaration: None,
+                    daily_inspection: None,
+                    instruction: None,
+                    report_vehicle_road_status: None,
+                    report_driver_alternation: None,
+                    report_no_report: None,
+                    temperature: None,
+                    systolic: None,
+                    diastolic: None,
+                    location: None,
+                }],
+                employees: vec![Employee {
+                    id: Uuid::from_u128(1),
+                    name: "佐藤".into(),
+                    driver_cd: Some("101".into()),
+                    active: true,
+                }],
+                offices: vec![Office {
+                    id: OFFICE.parse().unwrap(),
+                    name: "本社".into(),
+                    company_name: Some("甲社".into()),
+                }],
+                ..DbBook::default()
+            };
+            // 車両の点呼簿: 佐藤が車 "40" (営業所 1 → 本社) を運行
+            let mut vehicle_book = DbVehicleBook {
+                book: book.clone(),
+                vehicles: vec![DtakoVehicle {
+                    id: Uuid::from_u128(500),
+                    vehicle_cd: "40".into(),
+                    vehicle_name: "車40".into(),
+                    office_cd: Some("1".into()),
+                }],
+            };
+            vehicle_book.book.operations = vec![DtakoOp {
+                driver_id: Uuid::from_u128(1),
+                unko_no: "U1".into(),
+                vehicle_id: Some(Uuid::from_u128(500)),
+                office_cd: Some("1".into()),
+                office_name: Some("本社営業所".into()),
+                departure_at: None,
+                return_at: None,
+                garage_out_at: None,
+                garage_in_at: None,
+            }];
+            vehicle_book.book.sources = vec![Source {
+                source: "dtako_office".into(),
+                code: "1".into(),
+                office_id: OFFICE.parse().unwrap(),
+            }];
             Self {
-                book: Ok(DbBook {
-                    records: vec![TenkoRec {
-                        employee_id: Uuid::from_u128(1),
-                        tenko_type: "pre_operation".into(),
-                        recorded_at: "2026-12-06T22:00:00Z".parse().unwrap(),
-                        tenko_method: "対面点呼".into(),
-                        alcohol_result: None,
-                        alcohol_value: None,
-                        manager_name: None,
-                    }],
-                    employees: vec![Employee {
-                        id: Uuid::from_u128(1),
-                        name: "佐藤".into(),
-                        driver_cd: Some("101".into()),
-                        active: true,
-                    }],
-                    offices: vec![Office {
-                        id: OFFICE.parse().unwrap(),
-                        name: "本社".into(),
-                        company_name: Some("甲社".into()),
-                    }],
-                    ..DbBook::default()
-                }),
+                book: Ok(book),
+                vehicle_book: Ok(vehicle_book),
                 sources: Ok(SourcesData {
                     offices: vec![Office {
                         id: OFFICE.parse().unwrap(),
@@ -286,6 +357,7 @@ mod tests {
         fn failing() -> Self {
             Self {
                 book: Err(StoreError),
+                vehicle_book: Err(StoreError),
                 sources: Err(StoreError),
                 put: Err(StoreError),
                 delete: Err(StoreError),
@@ -302,6 +374,16 @@ mod tests {
         fn book(&self, t: Uuid, d: NaiveDate) -> BoxFuture<'_, Result<DbBook, StoreError>> {
             self.call(format!("book {t} {d}"));
             let r = self.book.clone();
+            Box::pin(async move { r })
+        }
+
+        fn vehicle_book(
+            &self,
+            t: Uuid,
+            d: NaiveDate,
+        ) -> BoxFuture<'_, Result<DbVehicleBook, StoreError>> {
+            self.call(format!("vehicle_book {t} {d}"));
+            let r = self.vehicle_book.clone();
             Box::pin(async move { r })
         }
 
@@ -448,6 +530,7 @@ mod tests {
         // 新しい口も認可の内側
         for (method, path) in [
             ("GET", "/api/tenko-book/book?date=2026-12-07"),
+            ("GET", "/api/tenko-book/vehicle-book?date=2026-12-07"),
             ("GET", "/api/tenko-book/office-sources"),
             ("DELETE", "/api/tenko-book/office-sources/dtako_office/1"),
         ] {
@@ -572,6 +655,66 @@ mod tests {
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(body, json!({ "error": "internal_error" }));
         assert_eq!(h.logs(), ["book: db"]);
+    }
+
+    #[tokio::test]
+    async fn vehicle_book_assembles_db_and_ichiban() {
+        let h = ok_harness();
+        let path = "/api/tenko-book/vehicle-book?date=2026-12-07";
+        let (status, body) = h.call("GET", path, &user_headers(), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(h.calls(), [format!("vehicle_book {TENANT} 2026-12-07")]);
+        assert_eq!(body["date"], "2026-12-07");
+        assert_eq!(body["ichiban"], json!({ "ok": true, "truncated": false }));
+        assert_eq!(body["unplaced_vehicle_count"], 0);
+        assert_eq!(body["unassigned"], json!([]));
+        let office = &body["offices"][0];
+        assert_eq!(office["office_name"], "本社");
+        assert_eq!(office["company_name"], "甲社");
+        let vehicle = &office["vehicles"][0];
+        assert_eq!(vehicle["vehicle_cd"], "40");
+        assert_eq!(vehicle["vehicle_name"], "車40");
+        assert_eq!(vehicle["operated"], true);
+        // 一番星の明細 (車輌C 0040・運転手C 101) が佐藤の行に付く
+        assert_eq!(vehicle["crews"][0]["name"], "佐藤");
+        // その車両の運行 (選べるように全部)
+        assert_eq!(
+            vehicle["crews"][0]["operations"],
+            json!([{ "unko_no": "U1", "garage_out_at": null, "garage_in_at": null,
+                     "departure_at": null, "return_at": null }])
+        );
+        assert_eq!(vehicle["crews"][0]["trips"][0]["customer_name"], "得意先甲");
+        assert!(h.logs().is_empty());
+
+        // 一番星に届かない → 200 のまま ok: false、ログは固定の語だけ
+        let h = harness(FakeStore::ok(), Some(FakeIchiban(vec![])));
+        let (status, body) = h.call("GET", path, &user_headers(), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["ichiban"], json!({ "ok": false, "truncated": false }));
+        assert_eq!(
+            body["offices"][0]["vehicles"][0]["crews"][0]["trips"],
+            json!([])
+        );
+        assert_eq!(h.logs(), ["vehicle-book: ichiban unavailable"]);
+
+        // 日付が違う → 400 (DB に行かない) / DB の失敗 → 500
+        let h = ok_harness();
+        let (status, body) = h
+            .call(
+                "GET",
+                "/api/tenko-book/vehicle-book?date=x",
+                &user_headers(),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body, json!({ "error": "invalid_date" }));
+        assert!(h.calls().is_empty());
+        let h = harness(FakeStore::failing(), Some(fake()));
+        let (status, body) = h.call("GET", path, &user_headers(), None).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body, json!({ "error": "internal_error" }));
+        assert_eq!(h.logs(), ["vehicle-book: db"]);
     }
 
     #[tokio::test]

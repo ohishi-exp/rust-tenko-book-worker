@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
 use serde::Serialize;
+use serde_json::Value;
 use uuid::Uuid;
 
 /// 対応表の source: 一番星の部門C
@@ -47,12 +48,28 @@ pub struct TenkoRec {
     pub alcohol_result: Option<String>,
     pub alcohol_value: Option<f64>,
     pub manager_name: Option<String>,
+    /// 自己申告 (tenko_records.self_declaration の JSON)
+    pub self_declaration: Option<Value>,
+    /// 日常点検 (tenko_records.daily_inspection の JSON)
+    pub daily_inspection: Option<Value>,
+    pub instruction: Option<String>,
+    pub report_vehicle_road_status: Option<String>,
+    pub report_driver_alternation: Option<String>,
+    pub report_no_report: Option<bool>,
+    pub temperature: Option<f64>,
+    pub systolic: Option<i32>,
+    pub diastolic: Option<i32>,
+    pub location: Option<String>,
 }
 
 /// デジタコの運行 1 件 (dtako_operations と、その営業所の dtako_offices)
 #[derive(Debug, Clone, PartialEq)]
 pub struct DtakoOp {
     pub driver_id: Uuid,
+    /// 運行NO (`/book` は使わない)
+    pub unko_no: String,
+    /// dtako_vehicles.id (運行に車両が無ければ `None`。`/book` は使わない)
+    pub vehicle_id: Option<Uuid>,
     pub office_cd: Option<String>,
     pub office_name: Option<String>,
     pub departure_at: Option<DateTime<Utc>>,
@@ -112,6 +129,8 @@ pub struct DbBook {
 #[derive(Debug, Clone, PartialEq)]
 pub struct IchibanTrip {
     pub driver_code: String,
+    /// 車輌C (`vehicle_number`。`/book` は使わない)
+    pub vehicle_code: String,
     pub customer_name: String,
     pub origin: String,
     pub dest: String,
@@ -129,6 +148,51 @@ pub struct Ichiban {
     pub truncated: bool,
 }
 
+/// 自己申告の 3 項目 (記録に無い・bool でなければ null)
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct SelfDeclaration {
+    pub illness: Option<bool>,
+    pub fatigue: Option<bool>,
+    pub sleep_deprivation: Option<bool>,
+}
+
+impl SelfDeclaration {
+    /// alc-tenko-worker の records.rs の `declaration` と同じ読み方
+    fn of(v: Option<&Value>) -> Self {
+        let flag = |key: &str| v.and_then(|v| v.get(key)).and_then(Value::as_bool);
+        Self {
+            illness: flag("illness"),
+            fatigue: flag("fatigue"),
+            sleep_deprivation: flag("sleep_deprivation"),
+        }
+    }
+}
+
+/// 日常点検の結果: 8 項目のどれかが "ng" なら "ng"、それ以外は "ok"、記録に無ければ `None`
+/// (alc-tenko-worker の records.rs の `inspection` と同じ判定)
+fn inspection(v: Option<&Value>) -> Option<&'static str> {
+    const ITEMS: [&str; 8] = [
+        "brakes",
+        "tires",
+        "lights",
+        "steering",
+        "wipers",
+        "mirrors",
+        "horn",
+        "seatbelts",
+    ];
+    v.map(|v| {
+        if ITEMS
+            .iter()
+            .any(|k| v.get(k).and_then(Value::as_str) == Some("ng"))
+        {
+            "ng"
+        } else {
+            "ok"
+        }
+    })
+}
+
 /// 点呼 1 件の中身
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Tenko {
@@ -137,6 +201,17 @@ pub struct Tenko {
     pub alcohol_result: Option<String>,
     pub alcohol_value: Option<f64>,
     pub manager_name: Option<String>,
+    pub self_declaration: SelfDeclaration,
+    /// "ok" | "ng" | null
+    pub daily_inspection: Option<&'static str>,
+    pub instruction: Option<String>,
+    pub report_vehicle_road_status: Option<String>,
+    pub report_driver_alternation: Option<String>,
+    pub report_no_report: Option<bool>,
+    pub temperature: Option<f64>,
+    pub systolic: Option<i32>,
+    pub diastolic: Option<i32>,
+    pub location: Option<String>,
 }
 
 /// 一番星の運行の様子 1 件
@@ -190,12 +265,13 @@ pub struct OfficeBook {
     pub rows: Vec<Row>,
 }
 
+/// 所属未確定の 1 行。理由の型は口ごとに違う (`/book` は [`Reason`])
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct Unassigned {
+pub struct Unassigned<R = Reason> {
     pub row: Row,
     pub ichiban_dept: Option<Affiliation>,
     pub dtako_office: Option<Affiliation>,
-    pub reason: Reason,
+    pub reason: R,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -220,6 +296,16 @@ fn tenko(r: &TenkoRec) -> Tenko {
         alcohol_result: r.alcohol_result.clone(),
         alcohol_value: r.alcohol_value,
         manager_name: r.manager_name.clone(),
+        self_declaration: SelfDeclaration::of(r.self_declaration.as_ref()),
+        daily_inspection: inspection(r.daily_inspection.as_ref()),
+        instruction: r.instruction.clone(),
+        report_vehicle_road_status: r.report_vehicle_road_status.clone(),
+        report_driver_alternation: r.report_driver_alternation.clone(),
+        report_no_report: r.report_no_report,
+        temperature: r.temperature,
+        systolic: r.systolic,
+        diastolic: r.diastolic,
+        location: r.location.clone(),
     }
 }
 
@@ -235,13 +321,11 @@ fn latest(records: &[&TenkoRec], tenko_type: &str) -> Option<Tenko> {
         .map(tenko)
 }
 
-/// 点呼簿を組み立てる
-pub fn build(date: NaiveDate, db: &DbBook, ichiban: Option<&Ichiban>) -> Book {
-    let employees: HashMap<Uuid, &Employee> = db.employees.iter().map(|e| (e.id, e)).collect();
-    // driver_cd → 社員。削除されていない社員を先に (同じ driver_cd が複数なら入力の順で先のもの)
+/// driver_cd → 社員。削除されていない社員を先に (同じ driver_cd が複数なら入力の順で先のもの)
+pub(crate) fn driver_index(employees: &[Employee]) -> HashMap<&str, &Employee> {
     let mut by_driver_cd: HashMap<&str, &Employee> = HashMap::new();
     for active in [true, false] {
-        for e in db.employees.iter().filter(|e| e.active == active) {
+        for e in employees.iter().filter(|e| e.active == active) {
             if let Some(cd) = e
                 .driver_cd
                 .as_deref()
@@ -252,45 +336,150 @@ pub fn build(date: NaiveDate, db: &DbBook, ichiban: Option<&Ichiban>) -> Book {
             }
         }
     }
+    by_driver_cd
+}
 
-    // 乗務員 (3 つの和) と、それぞれの材料
-    let mut members: BTreeSet<Uuid> = BTreeSet::new();
-    let mut records: HashMap<Uuid, Vec<&TenkoRec>> = HashMap::new();
-    for r in db
-        .records
-        .iter()
-        .filter(|r| employees.contains_key(&r.employee_id))
-    {
-        members.insert(r.employee_id);
-        records.entry(r.employee_id).or_default().push(r);
+pub(crate) fn to_trip(t: &IchibanTrip) -> Trip {
+    Trip {
+        customer_name: t.customer_name.clone(),
+        origin: t.origin.clone(),
+        dest: t.dest.clone(),
     }
-    let mut ops: HashMap<Uuid, Vec<&DtakoOp>> = HashMap::new();
-    for o in db
-        .operations
-        .iter()
-        .filter(|o| employees.contains_key(&o.driver_id))
-    {
-        members.insert(o.driver_id);
-        ops.entry(o.driver_id).or_default().push(o);
+}
+
+/// 乗務員 1 人の行。点呼は種別ごとの最新、出庫は最も早い・帰庫は最も遅い (garage が無ければ departure / return)
+pub(crate) fn make_row(
+    e: &Employee,
+    recs: &[&TenkoRec],
+    ops: &[&DtakoOp],
+    trips: Vec<Trip>,
+) -> Row {
+    Row {
+        employee_id: e.id,
+        name: e.name.clone(),
+        driver_cd: e.driver_cd.clone(),
+        pre: latest(recs, TYPE_PRE),
+        post: latest(recs, TYPE_POST),
+        normal: latest(recs, TYPE_NORMAL),
+        garage_out_at: ops
+            .iter()
+            .filter_map(|o| o.garage_out_at.or(o.departure_at))
+            .min(),
+        garage_in_at: ops
+            .iter()
+            .filter_map(|o| o.garage_in_at.or(o.return_at))
+            .max(),
+        trips,
     }
+}
+
+/// 一番星の所属 (driver_cd → 部門C)
+pub(crate) fn ichiban_affiliation(e: &Employee, ichiban: Option<&Ichiban>) -> Option<Affiliation> {
+    ichiban.and_then(|i| {
+        let cd = e.driver_cd.as_deref()?.trim();
+        let code = i.employee_depts.get(cd)?;
+        Some(Affiliation {
+            code: code.clone(),
+            name: i.dept_names.get(code).cloned().unwrap_or_default(),
+        })
+    })
+}
+
+/// デジタコの所属 (その日の運行の営業所。コード順) と、その先頭
+pub(crate) fn dtako_affiliations<'a>(
+    ops: &[&'a DtakoOp],
+) -> (BTreeMap<&'a str, &'a str>, Option<Affiliation>) {
+    let dtako: BTreeMap<&str, &str> = ops
+        .iter()
+        .filter_map(|o| {
+            let cd = o.office_cd.as_deref()?;
+            Some((cd, o.office_name.as_deref().unwrap_or_default()))
+        })
+        .collect();
+    let first = dtako.iter().next().map(|(code, name)| Affiliation {
+        code: (*code).to_owned(),
+        name: (*name).to_owned(),
+    });
+    (dtako, first)
+}
+
+/// 行の並び: 名前・社員 id の順
+pub(crate) fn by_name(a: &Row, b: &Row) -> Ordering {
+    a.name.cmp(&b.name).then(a.employee_id.cmp(&b.employee_id))
+}
+
+/// 対応表を (source, code) → 営業所 に引けるようにする
+pub(crate) fn mapping(sources: &[Source]) -> HashMap<(&str, &str), Uuid> {
+    sources
+        .iter()
+        .map(|s| ((s.source.as_str(), s.code.as_str()), s.office_id))
+        .collect()
+}
+
+/// [`office_order`] の順に並べた営業所
+pub(crate) fn sorted_offices(offices: &[Office]) -> Vec<&Office> {
+    let mut sorted: Vec<&Office> = offices.iter().collect();
+    sorted.sort_by(|a, b| office_order(a, b));
+    sorted
+}
+
+/// その日の材料を社員ごとに束ねたもの (employees に居ない社員の記録・運行は捨てる)
+pub(crate) struct ByEmployee<'a> {
+    pub employees: HashMap<Uuid, &'a Employee>,
+    pub by_driver_cd: HashMap<&'a str, &'a Employee>,
+    pub records: HashMap<Uuid, Vec<&'a TenkoRec>>,
+    pub ops: HashMap<Uuid, Vec<&'a DtakoOp>>,
+}
+
+impl<'a> ByEmployee<'a> {
+    pub(crate) fn new(db: &'a DbBook) -> Self {
+        let employees: HashMap<Uuid, &Employee> = db.employees.iter().map(|e| (e.id, e)).collect();
+        let mut records: HashMap<Uuid, Vec<&TenkoRec>> = HashMap::new();
+        for r in db
+            .records
+            .iter()
+            .filter(|r| employees.contains_key(&r.employee_id))
+        {
+            records.entry(r.employee_id).or_default().push(r);
+        }
+        let mut ops: HashMap<Uuid, Vec<&DtakoOp>> = HashMap::new();
+        for o in db
+            .operations
+            .iter()
+            .filter(|o| employees.contains_key(&o.driver_id))
+        {
+            ops.entry(o.driver_id).or_default().push(o);
+        }
+        Self {
+            by_driver_cd: driver_index(&db.employees),
+            employees,
+            records,
+            ops,
+        }
+    }
+}
+
+/// 点呼簿を組み立てる
+pub fn build(date: NaiveDate, db: &DbBook, ichiban: Option<&Ichiban>) -> Book {
+    let ByEmployee {
+        employees,
+        by_driver_cd,
+        mut records,
+        mut ops,
+    } = ByEmployee::new(db);
+
+    // 乗務員 (3 つの和) と、運行の様子
+    let mut members: BTreeSet<Uuid> = records.keys().chain(ops.keys()).copied().collect();
     let mut trips: HashMap<Uuid, Vec<Trip>> = HashMap::new();
     for t in ichiban.map(|i| i.trips.as_slice()).unwrap_or_default() {
         // employees に居ない driver_code は捨てる
         if let Some(e) = by_driver_cd.get(t.driver_code.trim()) {
             members.insert(e.id);
-            trips.entry(e.id).or_default().push(Trip {
-                customer_name: t.customer_name.clone(),
-                origin: t.origin.clone(),
-                dest: t.dest.clone(),
-            });
+            trips.entry(e.id).or_default().push(to_trip(t));
         }
     }
 
-    let mapping: HashMap<(&str, &str), Uuid> = db
-        .sources
-        .iter()
-        .map(|s| ((s.source.as_str(), s.code.as_str()), s.office_id))
-        .collect();
+    let mapping = mapping(&db.sources);
     let mut by_office: HashMap<Uuid, Vec<Row>> = HashMap::new();
     let mut unassigned: Vec<Unassigned> = Vec::new();
 
@@ -298,45 +487,10 @@ pub fn build(date: NaiveDate, db: &DbBook, ichiban: Option<&Ichiban>) -> Book {
         let e = employees[&id];
         let recs = records.remove(&id).unwrap_or_default();
         let my_ops = ops.remove(&id).unwrap_or_default();
-        let row = Row {
-            employee_id: id,
-            name: e.name.clone(),
-            driver_cd: e.driver_cd.clone(),
-            pre: latest(&recs, TYPE_PRE),
-            post: latest(&recs, TYPE_POST),
-            normal: latest(&recs, TYPE_NORMAL),
-            garage_out_at: my_ops
-                .iter()
-                .filter_map(|o| o.garage_out_at.or(o.departure_at))
-                .min(),
-            garage_in_at: my_ops
-                .iter()
-                .filter_map(|o| o.garage_in_at.or(o.return_at))
-                .max(),
-            trips: trips.remove(&id).unwrap_or_default(),
-        };
+        let row = make_row(e, &recs, &my_ops, trips.remove(&id).unwrap_or_default());
 
-        // 一番星の所属 (driver_cd → 部門C)
-        let ichiban_dept = ichiban.and_then(|i| {
-            let cd = e.driver_cd.as_deref()?.trim();
-            let code = i.employee_depts.get(cd)?;
-            Some(Affiliation {
-                code: code.clone(),
-                name: i.dept_names.get(code).cloned().unwrap_or_default(),
-            })
-        });
-        // デジタコの所属 (その日の運行の営業所。コード順)
-        let dtako: BTreeMap<&str, &str> = my_ops
-            .iter()
-            .filter_map(|o| {
-                let cd = o.office_cd.as_deref()?;
-                Some((cd, o.office_name.as_deref().unwrap_or_default()))
-            })
-            .collect();
-        let dtako_office = dtako.iter().next().map(|(code, name)| Affiliation {
-            code: (*code).to_owned(),
-            name: (*name).to_owned(),
-        });
+        let ichiban_dept = ichiban_affiliation(e, ichiban);
+        let (dtako, dtako_office) = dtako_affiliations(&my_ops);
 
         let ichiban_to = ichiban_dept
             .as_ref()
@@ -365,10 +519,7 @@ pub fn build(date: NaiveDate, db: &DbBook, ichiban: Option<&Ichiban>) -> Book {
         }
     }
 
-    let by_name = |a: &Row, b: &Row| a.name.cmp(&b.name).then(a.employee_id.cmp(&b.employee_id));
-    let mut sorted: Vec<&Office> = db.offices.iter().collect();
-    sorted.sort_by(|a, b| office_order(a, b));
-    let offices = sorted
+    let offices = sorted_offices(&db.offices)
         .into_iter()
         .map(|o| {
             let mut rows = by_office.remove(&o.id).unwrap_or_default();
@@ -387,17 +538,23 @@ pub fn build(date: NaiveDate, db: &DbBook, ichiban: Option<&Ichiban>) -> Book {
         date,
         offices,
         unassigned,
-        ichiban: IchibanStatus {
+        ichiban: IchibanStatus::of(ichiban),
+    }
+}
+
+impl IchibanStatus {
+    pub(crate) fn of(ichiban: Option<&Ichiban>) -> Self {
+        Self {
             ok: ichiban.is_some(),
             truncated: ichiban.is_some_and(|i| i.truncated),
-        },
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::{json, Value};
+    use serde_json::json;
 
     fn id(n: u128) -> Uuid {
         Uuid::from_u128(n)
@@ -429,6 +586,16 @@ mod tests {
             alcohol_result: Some("pass".into()),
             alcohol_value: Some(0.0),
             manager_name: manager.map(Into::into),
+            self_declaration: None,
+            daily_inspection: None,
+            instruction: None,
+            report_vehicle_road_status: None,
+            report_driver_alternation: None,
+            report_no_report: None,
+            temperature: None,
+            systolic: None,
+            diastolic: None,
+            location: None,
         }
     }
 
@@ -436,6 +603,8 @@ mod tests {
         let t = |i: usize| times[i].map(at);
         DtakoOp {
             driver_id: id(n),
+            unko_no: String::new(),
+            vehicle_id: None,
             office_cd: office.map(|o| o.0.into()),
             office_name: office.and_then(|o| o.1.map(Into::into)),
             departure_at: t(0),
@@ -456,6 +625,7 @@ mod tests {
     fn trip(cd: &str, customer: &str) -> IchibanTrip {
         IchibanTrip {
             driver_code: cd.into(),
+            vehicle_code: String::new(),
             customer_name: customer.into(),
             origin: "釧路".into(),
             dest: "帯広".into(),
@@ -593,6 +763,61 @@ mod tests {
         assert_eq!(to, at("2026-12-07T15:00:00Z"));
         assert!(is_source("ichiban_dept") && is_source("dtako_office"));
         assert!(!is_source("other") && !is_source(""));
+    }
+
+    #[test]
+    fn tenko_carries_record_columns() {
+        let full = TenkoRec {
+            self_declaration: Some(
+                json!({ "illness": false, "fatigue": true, "sleep_deprivation": "x" }),
+            ),
+            daily_inspection: Some(json!({ "brakes": "ok", "horn": "ng" })),
+            instruction: Some("安全運転".into()),
+            report_vehicle_road_status: Some("異常なし".into()),
+            report_driver_alternation: Some("なし".into()),
+            report_no_report: Some(true),
+            temperature: Some(36.4),
+            systolic: Some(120),
+            diastolic: Some(80),
+            location: Some("本社".into()),
+            ..rec(1, "pre_operation", "2026-12-06T21:00:00Z", None)
+        };
+        let v = serde_json::to_value(tenko(&full)).unwrap();
+        assert_eq!(
+            v,
+            json!({
+                "recorded_at": "2026-12-06T21:00:00Z",
+                "tenko_method": "対面点呼",
+                "alcohol_result": "pass",
+                "alcohol_value": 0.0,
+                "manager_name": null,
+                "self_declaration": { "illness": false, "fatigue": true, "sleep_deprivation": null },
+                "daily_inspection": "ng",
+                "instruction": "安全運転",
+                "report_vehicle_road_status": "異常なし",
+                "report_driver_alternation": "なし",
+                "report_no_report": true,
+                "temperature": 36.4,
+                "systolic": 120,
+                "diastolic": 80,
+                "location": "本社",
+            })
+        );
+        // 点検に ng が無ければ ok、記録が無ければ null。自己申告が無ければ 3 つとも null
+        let ok = TenkoRec {
+            daily_inspection: Some(json!({ "brakes": "ok", "tires": null })),
+            ..rec(1, "pre_operation", "2026-12-06T21:00:00Z", None)
+        };
+        assert_eq!(tenko(&ok).daily_inspection, Some("ok"));
+        let none = tenko(&rec(1, "pre_operation", "2026-12-06T21:00:00Z", None));
+        assert_eq!(none.daily_inspection, None);
+        let v = serde_json::to_value(&none).unwrap();
+        assert_eq!(
+            v["self_declaration"],
+            json!({ "illness": null, "fatigue": null, "sleep_deprivation": null })
+        );
+        assert_eq!(v["daily_inspection"], Value::Null);
+        assert_eq!(v["location"], Value::Null);
     }
 
     #[test]

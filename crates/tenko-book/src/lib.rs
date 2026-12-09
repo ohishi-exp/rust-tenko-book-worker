@@ -6,11 +6,13 @@
 //! - [`ichiban`] — 一番星 Worker の口の抽象と応答の解釈
 //! - [`pg`] — DB の読み書きの抽象と、SQL を流す 1 か所 (`tenant_tx` + `query_typed` 系だけ)
 //! - [`routes`] — 口 (`/api/tenko-book/…`)
+//! - [`vehicle_book`] — 車両の点呼簿の組み立て (純関数。1 行 = 車両)
 
 pub mod auth;
 pub mod book;
 pub mod ichiban;
 pub mod pg;
 pub mod routes;
+pub mod vehicle_book;
 
 pub use routes::{app, BookState, LogSink, HEALTH_PATH};
