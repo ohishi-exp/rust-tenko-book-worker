@@ -419,6 +419,7 @@ mod tests {
                     systolic: None,
                     diastolic: None,
                     location: None,
+                    device_offices: vec![],
                 }],
                 employees: vec![Employee {
                     id: Uuid::from_u128(1),

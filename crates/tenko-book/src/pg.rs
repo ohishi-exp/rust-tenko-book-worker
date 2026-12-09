@@ -115,20 +115,31 @@ pub trait Store: Send + Sync {
 
 pub mod sql {
     /// 点呼の記録 ($1 tenant_id / $2 以上 / $3 未満)。点呼者は 責任者名 → 判定者 (記録に紐づく判定の表の最新の行。
-    /// 無ければセッションの判定者) の順 (alc-tenko-worker の records.rs の LATERAL と同じ取り方)
+    /// 無ければセッションの判定者) の順 (alc-tenko-worker の records.rs の LATERAL と同じ取り方)。
+    /// 最後の 2 列は場所が空 (NULL か空白だけ) の記録だけ、その点呼のセッションの測定の端末 (measurements.device_id) が
+    /// 今登録されている点呼の営業所 (tenko_office_devices) の id と名前 (営業所名・id の順。無ければ空の配列)。
+    /// 記録は書き換えず、表示のときに場所を補う (`book::tenko`)
     pub const RECORDS: &str = "SELECT r.employee_id, r.tenko_type, r.recorded_at, r.tenko_method, \
          r.alcohol_result, r.alcohol_value, \
          COALESCE(NULLIF(btrim(r.responsible_manager_name), ''), \
              CASE WHEN j.id IS NULL THEN e.name ELSE j.judged_by_name END), \
          r.self_declaration::text, r.daily_inspection::text, r.instruction, \
          r.report_vehicle_road_status, r.report_driver_alternation, r.report_no_report, \
-         r.temperature, r.systolic, r.diastolic, r.location, r.id \
+         r.temperature, r.systolic, r.diastolic, r.location, r.id, \
+         COALESCE(dev.ids, '{}'), COALESCE(dev.names, '{}') \
          FROM alc_api.tenko_records r \
          LEFT JOIN alc_api.tenko_sessions s ON s.id = r.session_id AND s.tenant_id = r.tenant_id \
          LEFT JOIN alc_api.employees e ON e.id = s.manager_judgment_by AND e.tenant_id = r.tenant_id \
          LEFT JOIN LATERAL (SELECT jj.id, jj.judged_by_name FROM alc_api.tenko_record_judgments jj \
              WHERE jj.tenant_id = r.tenant_id AND jj.record_id = r.id \
              ORDER BY jj.created_at DESC, jj.id DESC LIMIT 1) j ON true \
+         LEFT JOIN LATERAL (SELECT array_agg(o.id ORDER BY o.name, o.id) AS ids, \
+             array_agg(o.name ORDER BY o.name, o.id) AS names \
+             FROM alc_api.measurements m \
+             JOIN alc_api.tenko_office_devices d ON d.tenant_id = m.tenant_id AND d.device_id = m.device_id \
+             JOIN alc_api.tenko_offices o ON o.tenant_id = d.tenant_id AND o.id = d.office_id \
+             WHERE NULLIF(btrim(r.location), '') IS NULL \
+             AND m.tenant_id = r.tenant_id AND m.id = s.measurement_id) dev ON true \
          WHERE r.tenant_id = $1 AND r.recorded_at >= $2 AND r.recorded_at < $3 \
          ORDER BY r.recorded_at, r.id";
 
@@ -347,6 +358,11 @@ async fn read_book(
                 systolic: r.get(14),
                 diastolic: r.get(15),
                 location: r.get(16),
+                device_offices: r
+                    .get::<_, Vec<Uuid>>(18)
+                    .into_iter()
+                    .zip(r.get::<_, Vec<String>>(19))
+                    .collect(),
             })
             .collect(),
         operations: operations
