@@ -78,13 +78,16 @@ pub mod sql {
     pub const EMPLOYEES: &str = "SELECT id, name, driver_cd, deleted_at IS NULL \
          FROM alc_api.employees WHERE tenant_id = $1 ORDER BY (deleted_at IS NULL) DESC, id";
 
-    /// 営業所と会社名 (事業者の名前 → 営業所の company_name。両方無ければ NULL)。
+    /// 営業所と会社名 (migration 214 の意味: 事業者の名前 → 営業所の company_name (空白だけは無いもの扱い) →
+    /// テナントの既定の事業者 (is_self) の名前。company_id が NULL の営業所は自社とみなす。どれも無ければ NULL)。
     /// 並びは `book::office_order` と同じ (会社名 (NULL は最後)・営業所名・id)。読んだ後も Rust で並べ直す
-    pub const OFFICES: &str =
-        "SELECT o.id, o.name, COALESCE(c.name, o.company_name) AS company_name \
+    pub const OFFICES: &str = "SELECT o.id, o.name, \
+         COALESCE(c.name, NULLIF(btrim(o.company_name), ''), s.name) AS company_name \
          FROM alc_api.tenko_offices o \
          LEFT JOIN alc_api.tenko_companies c ON c.tenant_id = o.tenant_id AND c.id = o.company_id \
-         WHERE o.tenant_id = $1 ORDER BY COALESCE(c.name, o.company_name) NULLS LAST, o.name, o.id";
+         LEFT JOIN alc_api.tenko_companies s ON s.tenant_id = o.tenant_id AND s.is_self \
+         WHERE o.tenant_id = $1 \
+         ORDER BY COALESCE(c.name, NULLIF(btrim(o.company_name), ''), s.name) NULLS LAST, o.name, o.id";
 
     pub const SOURCES: &str = "SELECT source, code, office_id FROM alc_api.tenko_office_sources \
          WHERE tenant_id = $1 ORDER BY source, code";

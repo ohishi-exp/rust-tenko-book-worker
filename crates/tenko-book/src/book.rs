@@ -70,8 +70,8 @@ pub struct Employee {
     pub active: bool,
 }
 
-/// 点呼の営業所 (tenko_offices)。`company_name` は事業者 (tenko_companies) の名前 → 営業所の company_name の順で、
-/// 両方無ければ `None`
+/// 点呼の営業所 (tenko_offices)。`company_name` は事業者 (tenko_companies) の名前 → 営業所の company_name
+/// (空白だけは無いもの扱い) → テナントの既定の事業者 (is_self) の名前の順で、どれも無ければ `None` (SQL で決める)
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Office {
     pub id: Uuid,
