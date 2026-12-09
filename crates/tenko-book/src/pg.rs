@@ -18,7 +18,7 @@ use uuid::Uuid;
 use crate::book::{
     jst_day_range, office_order, DbBook, DtakoOp, Employee, Office, Source, TenkoRec,
 };
-use crate::vehicle_book::{DbVehicleBook, DtakoVehicle};
+use crate::vehicle_book::{running_range, DbVehicleBook, DtakoVehicle};
 
 /// DB の失敗。中身は持たない (応答・ログに生のエラー文を出さない)
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -82,6 +82,21 @@ pub mod sql {
          LEFT JOIN alc_api.dtako_offices d ON d.id = o.office_id AND d.tenant_id = o.tenant_id \
          WHERE o.tenant_id = $1 AND COALESCE(o.operation_date, o.reading_date) = $2 \
          AND o.driver_id IS NOT NULL \
+         ORDER BY o.driver_id, o.unko_no, o.crew_role";
+
+    /// 車両の点呼簿の運行 ($1 tenant_id / $2 日付 / $3 以上 / $4 未満): 始業 (出庫、無ければ出発) が
+    /// `vehicle_book::running_range` の中 (デジタコの壁時計のまま比べる) の運行と、始業の無い運行のうち運行日 (無ければ読取日) = $2 のもの。
+    /// その日に掛かるかは `vehicle_book::runs_on` が決める (ここは全期間を持ってこないための前絞り)
+    pub const RUNNING_OPERATIONS: &str =
+        "SELECT o.driver_id, o.vehicle_id, d.office_cd, d.office_name, \
+         o.departure_at, o.return_at, o.garage_out_at, o.garage_in_at, o.unko_no \
+         FROM alc_api.dtako_operations o \
+         LEFT JOIN alc_api.dtako_offices d ON d.id = o.office_id AND d.tenant_id = o.tenant_id \
+         WHERE o.tenant_id = $1 AND o.driver_id IS NOT NULL \
+         AND (COALESCE(o.garage_out_at, o.departure_at) >= $3 \
+             AND COALESCE(o.garage_out_at, o.departure_at) < $4 \
+           OR COALESCE(o.garage_out_at, o.departure_at) IS NULL \
+             AND COALESCE(o.operation_date, o.reading_date) = $2) \
          ORDER BY o.driver_id, o.unko_no, o.crew_role";
 
     /// 車両の点呼簿に載せる車両 ($1 tenant_id / $2 日付): $2 までの 90 日 ($2 を含む) に運行がある車両と、
@@ -171,11 +186,13 @@ fn json(text: Option<String>) -> Option<serde_json::Value> {
     serde_json::from_str(&text?).ok()
 }
 
-/// 点呼簿の材料を読む (transaction の中)
+/// 点呼簿の材料を読む (transaction の中)。`running` = 車両の点呼簿 (運行はその日に掛かりうるもの。
+/// `/book` はその日の運行日 (無ければ読取日) の運行)
 async fn read_book(
     tx: &TenantTx<'_>,
     tenant_id: Uuid,
     date: NaiveDate,
+    running: bool,
 ) -> Result<DbBook, tokio_postgres::Error> {
     let (from, to) = jst_day_range(date);
     let records = tx
@@ -188,12 +205,25 @@ async fn read_book(
             ],
         )
         .await?;
-    let operations = tx
-        .query_typed(
+    let operations = if running {
+        let (op_from, op_to) = running_range(date);
+        tx.query_typed(
+            sql::RUNNING_OPERATIONS,
+            &[
+                (&tenant_id, Type::UUID),
+                (&date, Type::DATE),
+                (&op_from, Type::TIMESTAMPTZ),
+                (&op_to, Type::TIMESTAMPTZ),
+            ],
+        )
+        .await?
+    } else {
+        tx.query_typed(
             sql::OPERATIONS,
             &[(&tenant_id, Type::UUID), (&date, Type::DATE)],
         )
-        .await?;
+        .await?
+    };
     let employees = tx
         .query_typed(sql::EMPLOYEES, &[(&tenant_id, Type::UUID)])
         .await?;
@@ -259,7 +289,7 @@ impl Store for PgStore {
         Box::pin(async move {
             let mut pg = self.0.lock().await;
             pg.tenant_tx(tenant_id, move |tx| {
-                Box::pin(async move { read_book(tx, tenant_id, date).await })
+                Box::pin(async move { read_book(tx, tenant_id, date, false).await })
             })
             .await
             .map_err(|_| StoreError)
@@ -275,7 +305,7 @@ impl Store for PgStore {
             let mut pg = self.0.lock().await;
             pg.tenant_tx(tenant_id, move |tx| {
                 Box::pin(async move {
-                    let book = read_book(tx, tenant_id, date).await?;
+                    let book = read_book(tx, tenant_id, date, true).await?;
                     let vehicles = tx
                         .query_typed(
                             sql::VEHICLES,

@@ -311,14 +311,6 @@ fn tenko(r: &TenkoRec) -> Tenko {
     }
 }
 
-/// 行に載せる点呼
-struct Picked {
-    pre: Option<Tenko>,
-    post: Option<Tenko>,
-    normal: Option<Tenko>,
-    others: Vec<Tenko>,
-}
-
 /// 出庫の後でも乗務前点呼とみなす幅
 const PRE_AFTER_GARAGE_OUT: Duration = Duration::minutes(30);
 
@@ -327,61 +319,45 @@ fn dtako_wall_to_utc(t: DateTime<Utc>) -> DateTime<Utc> {
     t - Duration::hours(9)
 }
 
-/// 行に載せる点呼を選ぶ。`start` は始業 (出庫)・`end` は終業 (帰庫) で、どちらも本物の UTC に直したもの。
-/// tenko_type は当てにならない (乗務前の記録が帰庫の後にある等) ので、始業・終業が分かれば時刻で決める。
-/// 同じ時刻なら先に来たもの。
-/// - post: 終業以後に記録された点呼のうち最も早い 1 件 (種別は問わない)。
-///   終業が分からなければ乗務後のうち最も早い 1 件
+/// 行 1 つの pre・post を選ぶ (位置)。`sorted` は乗務員の載せる記録 (時刻順。同じ時刻は来た順)、`used` は他の行で使った記録
+/// (候補から外す)。`start` は始業 (出庫)・`end` は終業 (帰庫) で、どちらも本物の UTC に直したもの。
+/// 候補は隣の行で区切る: pre は `after` (前の行の帰庫) より後、post は `before` (次の行の出庫) より前 (無ければ区切らない)。
+/// tenko_type は当てにならない (乗務前の記録が帰庫の後にある等) ので、始業・終業が分かれば時刻で決める。同じ時刻なら先に来たもの。
+/// - post: 終業以後に記録された点呼のうち最も早い 1 件 (種別は問わない)。終業が分からなければ乗務後のうち最も早い 1 件
 /// - pre: 始業以前に記録された点呼のうち最も遅い (始業に最も近い) 1 件 (種別は問わない)。
-///   始業以前に無ければ、始業より後・始業 + 30 分以内の点呼のうち最も早い 1 件 (それも無ければ無し)。始業が分からなければ乗務前のうち最も早い 1 件。どちらも post に選んだ記録は使わない
-/// - normal: 区別なしの最新 1 件 (others にも載る)
-/// - others: pre・post に選ばれなかった全部 (始業と終業の間の点呼など)。時刻順 (同じ時刻なら来た順)
-///
-/// 種別が乗務前・乗務後・区別なしのどれでもない記録は載せない
-fn pick(records: &[&TenkoRec], start: Option<DateTime<Utc>>, end: Option<DateTime<Utc>>) -> Picked {
-    let mut sorted: Vec<&TenkoRec> = records
-        .iter()
-        .copied()
-        .filter(|r| [TYPE_PRE, TYPE_POST, TYPE_NORMAL].contains(&r.tenko_type.as_str()))
-        .collect();
-    // 安定な並べ替え (同じ時刻は来た順のまま)。position =「最も早い中で先に来たもの」
-    sorted.sort_by_key(|r| r.recorded_at);
-    // 条件に合う最も遅いもの。逆順で max_by_key (同値なら最後 = 正順で最初) を取ると、最も遅い中で先に来たもの
-    let last = |ok: &dyn Fn(usize, &TenkoRec) -> bool| {
-        sorted
-            .iter()
-            .enumerate()
-            .rev()
-            .filter(|(i, r)| ok(*i, r))
-            .max_by_key(|(_, r)| r.recorded_at)
-            .map(|(i, _)| i)
-    };
+///   始業以前に無ければ、始業より後・始業 + 30 分以内の点呼のうち最も早い 1 件 (それも無ければ無し)。
+///   始業が分からなければ乗務前のうち最も早い 1 件。どちらも post に選んだ記録は使わない
+fn pick(
+    sorted: &[&TenkoRec],
+    used: &[bool],
+    (start, end): (Option<DateTime<Utc>>, Option<DateTime<Utc>>),
+    (after, before): (Option<DateTime<Utc>>, Option<DateTime<Utc>>),
+) -> (Option<usize>, Option<usize>) {
+    let at = |i: usize| sorted[i].recorded_at;
+    let posts = || (0..sorted.len()).filter(|&i| !used[i] && before.is_none_or(|b| at(i) < b));
     let post = match end {
-        Some(end) => sorted.iter().position(|r| r.recorded_at >= end),
-        None => sorted.iter().position(|r| r.tenko_type == TYPE_POST),
+        Some(end) => posts().find(|&i| at(i) >= end),
+        None => posts().find(|&i| sorted[i].tenko_type == TYPE_POST),
+    };
+    let pres = || {
+        (0..sorted.len())
+            .filter(move |&i| !used[i] && Some(i) != post && after.is_none_or(|a| at(i) > a))
     };
     let pre = match start {
         // 乗務前点呼が出庫より少し後に記録されることがある (出庫 04:52 → 点呼 05:01)。
-        // 始業以前に無ければ、始業より後・始業 + 30 分以内で最も早いもの (中間点呼を乗務前にしない)
-        Some(start) => last(&|i, r| r.recorded_at <= start && Some(i) != post).or_else(|| {
-            (0..sorted.len())
-                .find(|&i| Some(i) != post && sorted[i].recorded_at <= start + PRE_AFTER_GARAGE_OUT)
-        }),
-        None => (0..sorted.len()).find(|&i| sorted[i].tenko_type == TYPE_PRE && Some(i) != post),
+        // 始業以前に無ければ、始業より後・始業 + 30 分以内で最も早いもの (中間点呼を乗務前にしない)。
+        // 最も遅いものは、逆順で max_by_key (同値なら最後 = 正順で最初) を取って、最も遅い中で先に来たもの
+        Some(start) => {
+            let before_start: Vec<usize> = pres().filter(|&i| at(i) <= start).collect();
+            before_start
+                .into_iter()
+                .rev()
+                .max_by_key(|&i| at(i))
+                .or_else(|| pres().find(|&i| at(i) <= start + PRE_AFTER_GARAGE_OUT))
+        }
+        None => pres().find(|&i| sorted[i].tenko_type == TYPE_PRE),
     };
-    let normal = last(&|_, r| r.tenko_type == TYPE_NORMAL);
-    let at = |i: Option<usize>| i.map(|i| tenko(sorted[i]));
-    Picked {
-        pre: at(pre),
-        post: at(post),
-        normal: at(normal),
-        others: sorted
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| Some(*i) != pre && Some(*i) != post)
-            .map(|(_, r)| tenko(r))
-            .collect(),
-    }
+    (pre, post)
 }
 
 /// driver_cd → 社員。削除されていない社員を先に (同じ driver_cd が複数なら入力の順で先のもの)
@@ -410,44 +386,145 @@ pub(crate) fn to_trip(t: &IchibanTrip) -> Trip {
     }
 }
 
-/// 乗務員 1 人の行。出庫は最も早い・帰庫は最も遅い (garage が無ければ departure / return)。
-/// 点呼は [`pick`] (乗務前は出庫以前で最も遅い (無ければ出庫 + 30 分以内で最も早い)・乗務後は帰庫以後で最も早い・残りは others)
+/// デジタコの壁時計 (末尾 Z) で見た、JST のその日の範囲 (半開区間)。当日 00:00Z 〜 翌日 00:00Z
+pub(crate) fn dtako_day(date: NaiveDate) -> (DateTime<Utc>, DateTime<Utc>) {
+    let start = date.and_time(NaiveTime::MIN).and_utc();
+    (start, start + Duration::days(1))
+}
+
+/// 始業 (出庫、無ければ出発) と終業 (帰庫、無ければ帰着)。デジタコの壁時計のまま
+pub(crate) fn op_start(o: &DtakoOp) -> Option<DateTime<Utc>> {
+    o.garage_out_at.or(o.departure_at)
+}
+
+pub(crate) fn op_end(o: &DtakoOp) -> Option<DateTime<Utc>> {
+    o.garage_in_at.or(o.return_at)
+}
+
+/// 行 1 つの中身: 出庫・帰庫 (デジタコの壁時計のまま。一番星だけの行は無し) と一番星の明細
+pub(crate) struct Slot {
+    pub garage_out_at: Option<DateTime<Utc>>,
+    pub garage_in_at: Option<DateTime<Utc>>,
+    pub trips: Vec<Trip>,
+}
+
+impl Slot {
+    /// 点呼を選ぶための始業・終業 (デジタコの壁時計のまま)。`day` (車両の点呼簿の日) が在れば、その日の外のもの
+    /// (何日もかかる運行の、その日より前の出庫・その日より後の帰庫) は使わない (= 種別で決める)
+    fn shift(&self, day: Option<NaiveDate>) -> (Option<DateTime<Utc>>, Option<DateTime<Utc>>) {
+        match day {
+            None => (self.garage_out_at, self.garage_in_at),
+            Some(day) => {
+                let (from, to) = dtako_day(day);
+                (
+                    self.garage_out_at.filter(|t| *t >= from),
+                    self.garage_in_at.filter(|t| *t < to),
+                )
+            }
+        }
+    }
+}
+
+/// 乗務員 1 人の行 (`slots` の順に作る。並びは呼び手が決める: 出庫の早い順、一番星だけの行は最後)。
+/// 点呼は**行ごと**に、その行の出庫・帰庫で [`pick`] で選ぶ ([`Slot::shift`]。`day` は車両の点呼簿の日)。
+/// - 候補は隣の行で区切る: pre は前の行の帰庫より後、post は次の行の出庫より前
+/// - 1 つの点呼は 1 か所だけ: 行は後ろから選び (行の中は post → pre。出庫・帰庫の無い行は最後に)、使った点呼は他の行の候補から外す。
+///   運行の間 (前の行の帰庫〜次の行の出庫) の点呼が 1 件なら次の行の pre (前の行の post は空)、2 件以上なら
+///   最も早いものが前の行の post・最も遅いものが次の行の pre で、残りは others。
+///   「始業点呼 → A → B → 終業点呼」なら A の pre と B の post だけが埋まる。その行に当たる点呼が無ければ空のまま
+///   (遠隔地の運行が隣の行から借りない)
+/// - どの行の pre・post にも使われなかった点呼は、最初の行の others に時刻順で全部 (画面は点呼一覧のモーダルでだけ見せる)
+/// - normal: その行に載る点呼 (pre・post・others) のうち区別なしの最新 1 件 (others にも載る)
+///
+/// 種別が乗務前・乗務後・区別なしのどれでもない記録は載せない
+pub(crate) fn make_rows(
+    e: &Employee,
+    recs: &[&TenkoRec],
+    day: Option<NaiveDate>,
+    slots: Vec<Slot>,
+) -> Vec<Row> {
+    let mut sorted: Vec<&TenkoRec> = recs
+        .iter()
+        .copied()
+        .filter(|r| [TYPE_PRE, TYPE_POST, TYPE_NORMAL].contains(&r.tenko_type.as_str()))
+        .collect();
+    // 安定な並べ替え (同じ時刻は来た順のまま)
+    sorted.sort_by_key(|r| r.recorded_at);
+    let mut used = vec![false; sorted.len()];
+    let mut row_of: Vec<Option<usize>> = vec![None; sorted.len()];
+    let mut picks: Vec<(Option<usize>, Option<usize>)> = vec![(None, None); slots.len()];
+    let utc = |t: Option<DateTime<Utc>>| t.map(dtako_wall_to_utc);
+    // 出庫・帰庫のある行を後ろから、それから出庫・帰庫の無い行 (出庫の無い運行・一番星だけの行。種別で決める) を前から
+    let timed = |n: &usize| slots[*n].garage_out_at.is_some() || slots[*n].garage_in_at.is_some();
+    let order: Vec<usize> = (0..slots.len())
+        .rev()
+        .filter(timed)
+        .chain((0..slots.len()).filter(|n| !timed(n)))
+        .collect();
+    for n in order {
+        let (start, end) = slots[n].shift(day);
+        let after = n.checked_sub(1).and_then(|p| slots[p].garage_in_at);
+        let before = slots.get(n + 1).and_then(|s| s.garage_out_at);
+        let (pre, post) = pick(
+            &sorted,
+            &used,
+            (utc(start), utc(end)),
+            (utc(after), utc(before)),
+        );
+        for i in pre.into_iter().chain(post) {
+            used[i] = true;
+            row_of[i] = Some(n);
+        }
+        picks[n] = (pre, post);
+    }
+    // 残り (others) は最初の行に
+    let row_of: Vec<usize> = row_of.into_iter().map(|n| n.unwrap_or(0)).collect();
+    slots
+        .into_iter()
+        .zip(picks)
+        .enumerate()
+        .map(|(n, (s, (pre, post)))| {
+            let mine: Vec<usize> = (0..sorted.len()).filter(|&i| row_of[i] == n).collect();
+            // 最も遅いもの。逆順で max_by_key (同値なら最後 = 正順で最初) を取ると、最も遅い中で先に来たもの
+            let normal = mine
+                .iter()
+                .rev()
+                .filter(|&&i| sorted[i].tenko_type == TYPE_NORMAL)
+                .max_by_key(|&&i| sorted[i].recorded_at);
+            Row {
+                employee_id: e.id,
+                name: e.name.clone(),
+                driver_cd: e.driver_cd.clone(),
+                pre: pre.map(|i| tenko(sorted[i])),
+                post: post.map(|i| tenko(sorted[i])),
+                normal: normal.map(|&i| tenko(sorted[i])),
+                others: mine
+                    .iter()
+                    .filter(|&&i| Some(i) != pre && Some(i) != post)
+                    .map(|&i| tenko(sorted[i]))
+                    .collect(),
+                garage_out_at: s.garage_out_at,
+                garage_in_at: s.garage_in_at,
+                trips: s.trips,
+            }
+        })
+        .collect()
+}
+
+/// 乗務員 1 人の 1 行。出庫は最も早い・帰庫は最も遅い (garage が無ければ departure / return)。点呼は [`make_rows`]
 pub(crate) fn make_row(
     e: &Employee,
     recs: &[&TenkoRec],
     ops: &[&DtakoOp],
     trips: Vec<Trip>,
+    day: Option<NaiveDate>,
 ) -> Row {
-    let garage_out_at = ops
-        .iter()
-        .filter_map(|o| o.garage_out_at.or(o.departure_at))
-        .min();
-    let garage_in_at = ops
-        .iter()
-        .filter_map(|o| o.garage_in_at.or(o.return_at))
-        .max();
-    let Picked {
-        pre,
-        post,
-        normal,
-        others,
-    } = pick(
-        recs,
-        garage_out_at.map(dtako_wall_to_utc),
-        garage_in_at.map(dtako_wall_to_utc),
-    );
-    Row {
-        employee_id: e.id,
-        name: e.name.clone(),
-        driver_cd: e.driver_cd.clone(),
-        pre,
-        post,
-        normal,
-        others,
-        garage_out_at,
-        garage_in_at,
+    let slot = Slot {
+        garage_out_at: ops.iter().filter_map(|o| op_start(o)).min(),
+        garage_in_at: ops.iter().filter_map(|o| op_end(o)).max(),
         trips,
-    }
+    };
+    make_rows(e, recs, day, vec![slot]).remove(0)
 }
 
 /// 一番星の所属 (driver_cd → 部門C)
@@ -500,7 +577,7 @@ pub(crate) fn sorted_offices(offices: &[Office]) -> Vec<&Office> {
     sorted
 }
 
-/// その日の材料を社員ごとに束ねたもの (employees に居ない社員の記録・運行は捨てる)
+/// その日の材料を社員ごとに束ねたもの (employees に居ない社員の記録・運行と、`keep` に合わない運行は捨てる)
 pub(crate) struct ByEmployee<'a> {
     pub employees: HashMap<Uuid, &'a Employee>,
     pub by_driver_cd: HashMap<&'a str, &'a Employee>,
@@ -509,7 +586,7 @@ pub(crate) struct ByEmployee<'a> {
 }
 
 impl<'a> ByEmployee<'a> {
-    pub(crate) fn new(db: &'a DbBook) -> Self {
+    pub(crate) fn new(db: &'a DbBook, keep: impl Fn(&DtakoOp) -> bool) -> Self {
         let employees: HashMap<Uuid, &Employee> = db.employees.iter().map(|e| (e.id, e)).collect();
         let mut records: HashMap<Uuid, Vec<&TenkoRec>> = HashMap::new();
         for r in db
@@ -523,7 +600,7 @@ impl<'a> ByEmployee<'a> {
         for o in db
             .operations
             .iter()
-            .filter(|o| employees.contains_key(&o.driver_id))
+            .filter(|o| employees.contains_key(&o.driver_id) && keep(o))
         {
             ops.entry(o.driver_id).or_default().push(o);
         }
@@ -543,7 +620,7 @@ pub fn build(date: NaiveDate, db: &DbBook, ichiban: Option<&Ichiban>) -> Book {
         by_driver_cd,
         mut records,
         mut ops,
-    } = ByEmployee::new(db);
+    } = ByEmployee::new(db, |_| true);
 
     // 乗務員 (3 つの和) と、運行の様子
     let mut members: BTreeSet<Uuid> = records.keys().chain(ops.keys()).copied().collect();
@@ -564,7 +641,13 @@ pub fn build(date: NaiveDate, db: &DbBook, ichiban: Option<&Ichiban>) -> Book {
         let e = employees[&id];
         let recs = records.remove(&id).unwrap_or_default();
         let my_ops = ops.remove(&id).unwrap_or_default();
-        let row = make_row(e, &recs, &my_ops, trips.remove(&id).unwrap_or_default());
+        let row = make_row(
+            e,
+            &recs,
+            &my_ops,
+            trips.remove(&id).unwrap_or_default(),
+            None,
+        );
 
         let ichiban_dept = ichiban_affiliation(e, ichiban);
         let (dtako, dtako_office) = dtako_affiliations(&my_ops);
@@ -1106,7 +1189,13 @@ mod tests {
         let refs: Vec<&TenkoRec> = recs.iter().collect();
         let ops = [op(1, None, [None, None, garage[0], garage[1]])];
         let ops: Vec<&DtakoOp> = ops.iter().filter(|_| garage != [None; 2]).collect();
-        let row = make_row(&emp(1, "岸上", Some("101"), true), &refs, &ops, vec![]);
+        let row = make_row(
+            &emp(1, "岸上", Some("101"), true),
+            &refs,
+            &ops,
+            vec![],
+            None,
+        );
         let t = |x: &Tenko| x.recorded_at.to_rfc3339();
         (
             row.pre.as_ref().map(t),
@@ -1278,7 +1367,7 @@ mod tests {
             ],
         )];
         let ops: Vec<&DtakoOp> = ops.iter().collect();
-        let row = make_row(&emp(1, "岸上", None, true), &refs, &ops, vec![]);
+        let row = make_row(&emp(1, "岸上", None, true), &refs, &ops, vec![], None);
         assert_eq!(row.pre.unwrap().manager_name.as_deref(), Some("出庫先"));
         assert_eq!(row.post.unwrap().manager_name.as_deref(), Some("先"));
         let normal = row.normal.unwrap();
