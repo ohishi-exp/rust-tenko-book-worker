@@ -20,6 +20,7 @@ use crate::book::{
     jst_day_range, office_order, DbBook, DtakoOp, Employee, LocationCandidate, Office, Source,
     TenkoRec,
 };
+use crate::carins::grant_date;
 use crate::entry::{BookEntry, EntrySlot};
 use crate::vehicle_book::{running_range, DbVehicleBook, DtakoVehicle, LinkKind, TenkoLink};
 
@@ -342,6 +343,12 @@ pub mod sql {
          ORDER BY v.id, COALESCE(o.operation_date, o.reading_date) DESC, \
          o.departure_at DESC NULLS LAST, o.unko_no DESC, o.crew_role";
 
+    /// 電子車検証の登録番号と登録年月日 (元号・年・月・日の TEXT。西暦への変換は `carins::grant_date`)。
+    /// car_inspection は FORCE RLS (tenant_isolation) が効くが、ほかと揃えて tenant_id でも絞る
+    pub const CAR_REGISTRATIONS: &str =
+        "SELECT \"EntryNoCarNo\", \"ReggrantdateE\", \"ReggrantdateY\", \
+         \"ReggrantdateM\", \"ReggrantdateD\" FROM alc_api.car_inspection WHERE tenant_id = $1";
+
     /// テナントの社員 (削除されたものも。driver_cd の突き合わせでは削除されていない方を先に使う)
     pub const EMPLOYEES: &str = "SELECT id, name, driver_cd, deleted_at IS NULL \
          FROM alc_api.employees WHERE tenant_id = $1 ORDER BY (deleted_at IS NULL) DESC, id";
@@ -596,8 +603,15 @@ impl Store for PgStore {
                             &[(&tenant_id, Type::UUID), (&date, Type::DATE)],
                         )
                         .await?;
+                    let registrations = tx
+                        .query_typed(sql::CAR_REGISTRATIONS, &[(&tenant_id, Type::UUID)])
+                        .await?;
                     Ok(DbVehicleBook {
                         book,
+                        car_registrations: registrations
+                            .iter()
+                            .map(|r| (r.get(0), grant_date(r.get(1), r.get(2), r.get(3), r.get(4))))
+                            .collect(),
                         entries: entries
                             .iter()
                             .filter_map(|r| {
