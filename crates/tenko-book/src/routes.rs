@@ -308,6 +308,7 @@ mod tests {
             };
             vehicle_book.book.operations = vec![DtakoOp {
                 driver_id: Uuid::from_u128(1),
+                unko_no: "U1".into(),
                 vehicle_id: Some(Uuid::from_u128(500)),
                 office_cd: Some("1".into()),
                 office_name: Some("本社営業所".into()),
@@ -666,6 +667,12 @@ mod tests {
         assert_eq!(vehicle["operated"], true);
         // 一番星の明細 (車輌C 0040・運転手C 101) が佐藤の行に付く
         assert_eq!(vehicle["crews"][0]["name"], "佐藤");
+        // その車両の運行 (選べるように全部)
+        assert_eq!(
+            vehicle["crews"][0]["operations"],
+            json!([{ "unko_no": "U1", "garage_out_at": null, "garage_in_at": null,
+                     "departure_at": null, "return_at": null }])
+        );
         assert_eq!(vehicle["crews"][0]["trips"][0]["customer_name"], "得意先甲");
         assert!(h.logs().is_empty());
 

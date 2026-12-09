@@ -74,7 +74,7 @@ pub mod sql {
 
     /// その日のデジタコの運行 ($1 tenant_id / $2 日付)。営業所は dtako_offices.office_cd に引き直す
     pub const OPERATIONS: &str = "SELECT o.driver_id, o.vehicle_id, d.office_cd, d.office_name, \
-         o.departure_at, o.return_at, o.garage_out_at, o.garage_in_at \
+         o.departure_at, o.return_at, o.garage_out_at, o.garage_in_at, o.unko_no \
          FROM alc_api.dtako_operations o \
          LEFT JOIN alc_api.dtako_offices d ON d.id = o.office_id AND d.tenant_id = o.tenant_id \
          WHERE o.tenant_id = $1 AND COALESCE(o.operation_date, o.reading_date) = $2 \
@@ -212,6 +212,7 @@ async fn read_book(
             .iter()
             .map(|r| DtakoOp {
                 driver_id: r.get(0),
+                unko_no: r.get(8),
                 vehicle_id: r.get(1),
                 office_cd: r.get(2),
                 office_name: r.get(3),

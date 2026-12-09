@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use chrono::NaiveDate;
+use chrono::{DateTime, NaiveDate, Utc};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -47,6 +47,45 @@ pub fn ichiban_vehicle_code(cd: &str) -> String {
     format!("{:0>4}", cd.trim().trim_start_matches('0'))
 }
 
+/// 運行 1 件の時刻 (デジタコの値をそのまま。画面で出庫・帰庫を選ぶ材料)
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Operation {
+    pub unko_no: String,
+    pub garage_out_at: Option<DateTime<Utc>>,
+    pub garage_in_at: Option<DateTime<Utc>>,
+    pub departure_at: Option<DateTime<Utc>>,
+    pub return_at: Option<DateTime<Utc>>,
+}
+
+/// 車両の乗務員 1 人の行: `/book` と同じ [`Row`] (出庫・帰庫は最も早い・最も遅いものを既定値として) に、
+/// その日のその車両の運行を出庫の早い順 (出庫が無ければ出発。どちらも無ければ最後、同じなら運行NO 順) に並べたもの
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CrewRow {
+    #[serde(flatten)]
+    pub row: Row,
+    pub operations: Vec<Operation>,
+}
+
+fn operations(ops: &[&DtakoOp]) -> Vec<Operation> {
+    let mut ops = ops.to_vec();
+    ops.sort_by(|a, b| {
+        let key = |o: &DtakoOp| {
+            let out = o.garage_out_at.or(o.departure_at);
+            (out.is_none(), out)
+        };
+        key(a).cmp(&key(b)).then(a.unko_no.cmp(&b.unko_no))
+    });
+    ops.into_iter()
+        .map(|o| Operation {
+            unko_no: o.unko_no.clone(),
+            garage_out_at: o.garage_out_at,
+            garage_in_at: o.garage_in_at,
+            departure_at: o.departure_at,
+            return_at: o.return_at,
+        })
+        .collect()
+}
+
 /// 車両 1 台の行
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct VehicleRow {
@@ -55,7 +94,7 @@ pub struct VehicleRow {
     /// その日に運行がある
     pub operated: bool,
     /// その日にこの車両を運行した乗務員 (名前順)
-    pub crews: Vec<Row>,
+    pub crews: Vec<CrewRow>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -144,7 +183,7 @@ pub fn build(date: NaiveDate, db: &DbVehicleBook, ichiban: Option<&Ichiban>) -> 
                 .map(|v| {
                     let drivers = vehicle_ops.remove(&v.id).unwrap_or_default();
                     let code = ichiban_vehicle_code(&v.vehicle_cd);
-                    let mut crews: Vec<Row> = drivers
+                    let mut crews: Vec<CrewRow> = drivers
                         .iter()
                         .map(|(driver_id, my_ops)| {
                             crewed.insert(*driver_id);
@@ -156,10 +195,13 @@ pub fn build(date: NaiveDate, db: &DbVehicleBook, ichiban: Option<&Ichiban>) -> 
                                 .cloned()
                                 .unwrap_or_default();
                             let recs = records.get(driver_id).cloned().unwrap_or_default();
-                            make_row(e, &recs, my_ops, my_trips)
+                            CrewRow {
+                                row: make_row(e, &recs, my_ops, my_trips),
+                                operations: operations(my_ops),
+                            }
                         })
                         .collect();
-                    crews.sort_by(by_name);
+                    crews.sort_by(|a, b| by_name(&a.row, &b.row));
                     VehicleRow {
                         vehicle_cd: v.vehicle_cd.clone(),
                         vehicle_name: v.vehicle_name.clone(),
@@ -231,7 +273,6 @@ pub fn build(date: NaiveDate, db: &DbVehicleBook, ichiban: Option<&Ichiban>) -> 
 mod tests {
     use super::*;
     use crate::book::{Employee, IchibanTrip, Office, Source, TenkoRec, SOURCE_ICHIBAN_DEPT};
-    use chrono::{DateTime, Utc};
     use serde_json::{json, Value};
 
     fn id(n: u128) -> Uuid {
@@ -270,6 +311,7 @@ mod tests {
     fn op(driver: u128, vehicle: Option<u128>, office: Option<&str>, out: Option<&str>) -> DtakoOp {
         DtakoOp {
             driver_id: id(driver),
+            unko_no: format!("U{driver}-{}", out.unwrap_or("")),
             vehicle_id: vehicle.map(id),
             office_cd: office.map(Into::into),
             office_name: office.map(|o| format!("営業所{o}")),
@@ -439,7 +481,7 @@ mod tests {
         assert_eq!(cds, [("0012", true, 1), ("040", true, 2), ("7", false, 0)]);
 
         // 車 0012: 佐藤 (明細は車 0012 のものだけ。点呼は乗務員で結ぶ)
-        let row = &a[0].crews[0];
+        let row = &a[0].crews[0].row;
         assert_eq!(row.name, "佐藤");
         assert_eq!(customers(row), ["得意先丁"]);
         assert!(row.pre.is_some() && row.post.is_some());
@@ -447,13 +489,28 @@ mod tests {
 
         // 車 040: 佐藤・鈴木 (名前順)。明細は車輌C と運転手C の両方で結ぶ
         let crews = &a[1].crews;
-        assert_eq!(crews[0].name, "佐藤");
-        assert_eq!(customers(&crews[0]), ["得意先甲", "得意先乙"]);
-        assert_eq!(crews[0].garage_out_at, Some(at("2026-12-07T22:00:00Z")));
-        assert_eq!(crews[1].name, "鈴木");
-        assert_eq!(customers(&crews[1]), ["得意先丙"]);
-        assert_eq!(crews[1].garage_out_at, Some(at("2026-12-07T22:30:00Z")));
-        assert!(crews[1].pre.is_none());
+        assert_eq!(crews[0].row.name, "佐藤");
+        assert_eq!(customers(&crews[0].row), ["得意先甲", "得意先乙"]);
+        assert_eq!(crews[0].row.garage_out_at, Some(at("2026-12-07T22:00:00Z")));
+        assert_eq!(crews[1].row.name, "鈴木");
+        assert_eq!(customers(&crews[1].row), ["得意先丙"]);
+        assert_eq!(crews[1].row.garage_out_at, Some(at("2026-12-07T22:30:00Z")));
+        assert!(crews[1].row.pre.is_none());
+        // 鈴木の運行は 2 件とも、出庫の早い順に
+        let unko: Vec<_> = crews[1]
+            .operations
+            .iter()
+            .map(|o| o.unko_no.as_str())
+            .collect();
+        assert_eq!(unko, ["U2-2026-12-07T22:30:00Z", "U2-2026-12-07T23:00:00Z"]);
+        // 応答では Row の欄と operations が同じ階層に並ぶ
+        let crew = serde_json::to_value(&crews[1]).unwrap();
+        assert_eq!(crew["name"], "鈴木");
+        assert_eq!(
+            crew["operations"][0],
+            json!({ "unko_no": "U2-2026-12-07T22:30:00Z", "garage_out_at": "2026-12-07T22:30:00Z",
+                    "garage_in_at": null, "departure_at": null, "return_at": null })
+        );
 
         // 応答の形
         let v = serde_json::to_value(&book).unwrap();
@@ -512,6 +569,31 @@ mod tests {
     }
 
     #[test]
+    fn operations_are_ordered_by_garage_out() {
+        let mk = |unko: &str, out: Option<&str>, dep: Option<&str>| DtakoOp {
+            unko_no: unko.into(),
+            departure_at: dep.map(at),
+            ..op(1, Some(501), None, out)
+        };
+        let ops = [
+            mk("U5", None, None),
+            mk("U4", None, Some("2026-12-08T03:00:00Z")),
+            mk(
+                "U3",
+                Some("2026-12-08T05:00:00Z"),
+                Some("2026-12-08T01:00:00Z"),
+            ),
+            mk("U2", Some("2026-12-08T02:00:00Z"), None),
+            mk("U1", Some("2026-12-08T02:00:00Z"), None),
+            mk("U0", None, None),
+        ];
+        let refs: Vec<&DtakoOp> = ops.iter().collect();
+        let got: Vec<_> = operations(&refs).into_iter().map(|o| o.unko_no).collect();
+        // 出庫 (無ければ出発) の早い順・同じなら運行NO 順・どちらも無いものは最後
+        assert_eq!(got, ["U1", "U2", "U4", "U3", "U0", "U5"]);
+    }
+
+    #[test]
     fn without_ichiban_vehicles_have_no_trips() {
         let book = build(day(), &db(), None);
         assert_eq!(
@@ -522,7 +604,10 @@ mod tests {
             }
         );
         let a = &book.offices[0].vehicles;
-        assert!(a.iter().flat_map(|v| &v.crews).all(|r| r.trips.is_empty()));
+        assert!(a
+            .iter()
+            .flat_map(|v| &v.crews)
+            .all(|c| c.row.trips.is_empty()));
         assert_eq!(a[1].crews.len(), 2);
         // 一番星にしか居ない 伊藤 は出ない
         let names: Vec<_> = book

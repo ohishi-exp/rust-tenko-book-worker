@@ -53,6 +53,8 @@ pub struct TenkoRec {
 #[derive(Debug, Clone, PartialEq)]
 pub struct DtakoOp {
     pub driver_id: Uuid,
+    /// 運行NO (`/book` は使わない)
+    pub unko_no: String,
     /// dtako_vehicles.id (運行に車両が無ければ `None`。`/book` は使わない)
     pub vehicle_id: Option<Uuid>,
     pub office_cd: Option<String>,
@@ -512,6 +514,7 @@ mod tests {
         let t = |i: usize| times[i].map(at);
         DtakoOp {
             driver_id: id(n),
+            unko_no: String::new(),
             vehicle_id: None,
             office_cd: office.map(|o| o.0.into()),
             office_name: office.and_then(|o| o.1.map(Into::into)),
