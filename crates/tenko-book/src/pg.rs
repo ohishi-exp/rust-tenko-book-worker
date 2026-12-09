@@ -134,7 +134,7 @@ pub mod sql {
 
     /// その日のデジタコの運行 ($1 tenant_id / $2 日付)。営業所は dtako_offices.office_cd に引き直す
     pub const OPERATIONS: &str = "SELECT o.driver_id, o.vehicle_id, d.office_cd, d.office_name, \
-         o.departure_at, o.return_at, o.garage_out_at, o.garage_in_at, o.unko_no \
+         o.departure_at, o.return_at, o.garage_out_at, o.garage_in_at, o.unko_no, o.total_distance \
          FROM alc_api.dtako_operations o \
          LEFT JOIN alc_api.dtako_offices d ON d.id = o.office_id AND d.tenant_id = o.tenant_id \
          WHERE o.tenant_id = $1 AND COALESCE(o.operation_date, o.reading_date) = $2 \
@@ -146,7 +146,7 @@ pub mod sql {
     /// その日に掛かるかは `vehicle_book::runs_on` が決める (ここは全期間を持ってこないための前絞り)
     pub const RUNNING_OPERATIONS: &str =
         "SELECT o.driver_id, o.vehicle_id, d.office_cd, d.office_name, \
-         o.departure_at, o.return_at, o.garage_out_at, o.garage_in_at, o.unko_no \
+         o.departure_at, o.return_at, o.garage_out_at, o.garage_in_at, o.unko_no, o.total_distance \
          FROM alc_api.dtako_operations o \
          LEFT JOIN alc_api.dtako_offices d ON d.id = o.office_id AND d.tenant_id = o.tenant_id \
          WHERE o.tenant_id = $1 AND o.driver_id IS NOT NULL \
@@ -361,6 +361,7 @@ async fn read_book(
                 return_at: r.get(5),
                 garage_out_at: r.get(6),
                 garage_in_at: r.get(7),
+                total_distance: r.get(9),
             })
             .collect(),
         employees: employees

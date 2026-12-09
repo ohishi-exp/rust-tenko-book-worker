@@ -78,6 +78,18 @@ pub struct DtakoOp {
     pub return_at: Option<DateTime<Utc>>,
     pub garage_out_at: Option<DateTime<Utc>>,
     pub garage_in_at: Option<DateTime<Utc>>,
+    /// 走行距離 (km。dtako_operations.total_distance)
+    pub total_distance: Option<f64>,
+}
+
+/// 空の運行 (帰庫の直後にカードを入れ直した等): 始業〜終業が 5 分未満、かつ走行距離が 1 km 未満 (無いものも)。
+/// 始業か終業が無い運行は当たらない。点呼簿では無かったものとして扱う (件数だけ `ignored_operation_count` に出す)
+pub fn is_tiny(o: &DtakoOp) -> bool {
+    let short = match (op_start(o), op_end(o)) {
+        (Some(start), Some(end)) => end - start < Duration::minutes(5),
+        _ => false,
+    };
+    short && o.total_distance.is_none_or(|km| km < 1.0)
 }
 
 /// 社員 (employees)。`active` = 削除されていない
@@ -292,6 +304,8 @@ pub struct Book {
     pub date: NaiveDate,
     pub offices: Vec<OfficeBook>,
     pub unassigned: Vec<Unassigned>,
+    /// 空の運行 ([`is_tiny`]) として除いた運行の件数
+    pub ignored_operation_count: usize,
     pub ichiban: IchibanStatus,
 }
 
@@ -582,12 +596,14 @@ pub(crate) fn sorted_offices(offices: &[Office]) -> Vec<&Office> {
     sorted
 }
 
-/// その日の材料を社員ごとに束ねたもの (employees に居ない社員の記録・運行と、`keep` に合わない運行は捨てる)
+/// その日の材料を社員ごとに束ねたもの (employees に居ない社員の記録・運行と、`keep` に合わない運行は捨てる。
+/// 残った運行のうち空の運行 ([`is_tiny`]) も捨て、その件数を `ignored` に数える)
 pub(crate) struct ByEmployee<'a> {
     pub employees: HashMap<Uuid, &'a Employee>,
     pub by_driver_cd: HashMap<&'a str, &'a Employee>,
     pub records: HashMap<Uuid, Vec<&'a TenkoRec>>,
     pub ops: HashMap<Uuid, Vec<&'a DtakoOp>>,
+    pub ignored: usize,
 }
 
 impl<'a> ByEmployee<'a> {
@@ -602,18 +618,24 @@ impl<'a> ByEmployee<'a> {
             records.entry(r.employee_id).or_default().push(r);
         }
         let mut ops: HashMap<Uuid, Vec<&DtakoOp>> = HashMap::new();
+        let mut ignored = 0;
         for o in db
             .operations
             .iter()
             .filter(|o| employees.contains_key(&o.driver_id) && keep(o))
         {
-            ops.entry(o.driver_id).or_default().push(o);
+            if is_tiny(o) {
+                ignored += 1;
+            } else {
+                ops.entry(o.driver_id).or_default().push(o);
+            }
         }
         Self {
             by_driver_cd: driver_index(&db.employees),
             employees,
             records,
             ops,
+            ignored,
         }
     }
 }
@@ -625,6 +647,7 @@ pub fn build(date: NaiveDate, db: &DbBook, ichiban: Option<&Ichiban>) -> Book {
         by_driver_cd,
         mut records,
         mut ops,
+        ignored,
     } = ByEmployee::new(db, |_| true);
 
     // 乗務員 (3 つの和) と、運行の様子
@@ -703,6 +726,7 @@ pub fn build(date: NaiveDate, db: &DbBook, ichiban: Option<&Ichiban>) -> Book {
         date,
         offices,
         unassigned,
+        ignored_operation_count: ignored,
         ichiban: IchibanStatus::of(ichiban),
     }
 }
@@ -777,6 +801,7 @@ mod tests {
             return_at: t(1),
             garage_out_at: t(2),
             garage_in_at: t(3),
+            total_distance: None,
         }
     }
 
@@ -1395,6 +1420,69 @@ mod tests {
                 ("2026-12-08T10:00:00+00:00".to_owned(), Some("区別なし先")),
                 ("2026-12-08T10:00:00+00:00".to_owned(), Some("区別なし後")),
             ]
+        );
+    }
+
+    #[test]
+    fn tiny_operations_are_ignored() {
+        let span = |start: &str, end: &str, km: Option<f64>| DtakoOp {
+            total_distance: km,
+            ..op(1, Some(("1", None)), [None, None, Some(start), Some(end)])
+        };
+        // 5 分未満かつ 1 km 未満 (無いものも) だけが空の運行。始業か終業が無い運行は当たらない
+        assert!(is_tiny(&span(
+            "2026-12-07T16:50:47Z",
+            "2026-12-07T16:51:26Z",
+            Some(0.0)
+        )));
+        assert!(is_tiny(&span(
+            "2026-12-07T08:00:00Z",
+            "2026-12-07T08:04:59Z",
+            None
+        )));
+        assert!(!is_tiny(&span(
+            "2026-12-07T08:00:00Z",
+            "2026-12-07T08:04:00Z",
+            Some(3.0)
+        )));
+        assert!(!is_tiny(&span(
+            "2026-12-07T08:00:00Z",
+            "2026-12-07T08:05:00Z",
+            Some(0.0)
+        )));
+        assert!(!is_tiny(&span(
+            "2026-12-07T08:00:00Z",
+            "2026-12-07T08:06:00Z",
+            Some(0.0)
+        )));
+        assert!(!is_tiny(&op(1, None, [None; 4])));
+        assert!(!is_tiny(&op(
+            1,
+            None,
+            [None, None, Some("2026-12-07T08:00:00Z"), None]
+        )));
+
+        // /book: 空の運行だけの人は行にならず、件数だけ出る
+        let db = DbBook {
+            employees: vec![emp(1, "岸上", None, true)],
+            operations: vec![span(
+                "2026-12-07T16:50:47Z",
+                "2026-12-07T16:51:26Z",
+                Some(0.0),
+            )],
+            offices: vec![Office {
+                id: id(900),
+                name: "A".into(),
+                company_name: None,
+            }],
+            ..DbBook::default()
+        };
+        let book = build(day(), &db, None);
+        assert_eq!(book.ignored_operation_count, 1);
+        assert!(book.offices[0].rows.is_empty() && book.unassigned.is_empty());
+        assert_eq!(
+            serde_json::to_value(&book).unwrap()["ignored_operation_count"],
+            1
         );
     }
 }

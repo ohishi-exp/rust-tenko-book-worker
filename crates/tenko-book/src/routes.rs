@@ -454,6 +454,7 @@ mod tests {
                 return_at: None,
                 garage_out_at: None,
                 garage_in_at: None,
+                total_distance: None,
             }];
             vehicle_book.book.sources = vec![Source {
                 source: "dtako_office".into(),
