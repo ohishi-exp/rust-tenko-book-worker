@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
 use serde::Serialize;
+use serde_json::Value;
 use uuid::Uuid;
 
 /// 対応表の source: 一番星の部門C
@@ -47,6 +48,18 @@ pub struct TenkoRec {
     pub alcohol_result: Option<String>,
     pub alcohol_value: Option<f64>,
     pub manager_name: Option<String>,
+    /// 自己申告 (tenko_records.self_declaration の JSON)
+    pub self_declaration: Option<Value>,
+    /// 日常点検 (tenko_records.daily_inspection の JSON)
+    pub daily_inspection: Option<Value>,
+    pub instruction: Option<String>,
+    pub report_vehicle_road_status: Option<String>,
+    pub report_driver_alternation: Option<String>,
+    pub report_no_report: Option<bool>,
+    pub temperature: Option<f64>,
+    pub systolic: Option<i32>,
+    pub diastolic: Option<i32>,
+    pub location: Option<String>,
 }
 
 /// デジタコの運行 1 件 (dtako_operations と、その営業所の dtako_offices)
@@ -135,6 +148,51 @@ pub struct Ichiban {
     pub truncated: bool,
 }
 
+/// 自己申告の 3 項目 (記録に無い・bool でなければ null)
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct SelfDeclaration {
+    pub illness: Option<bool>,
+    pub fatigue: Option<bool>,
+    pub sleep_deprivation: Option<bool>,
+}
+
+impl SelfDeclaration {
+    /// alc-tenko-worker の records.rs の `declaration` と同じ読み方
+    fn of(v: Option<&Value>) -> Self {
+        let flag = |key: &str| v.and_then(|v| v.get(key)).and_then(Value::as_bool);
+        Self {
+            illness: flag("illness"),
+            fatigue: flag("fatigue"),
+            sleep_deprivation: flag("sleep_deprivation"),
+        }
+    }
+}
+
+/// 日常点検の結果: 8 項目のどれかが "ng" なら "ng"、それ以外は "ok"、記録に無ければ `None`
+/// (alc-tenko-worker の records.rs の `inspection` と同じ判定)
+fn inspection(v: Option<&Value>) -> Option<&'static str> {
+    const ITEMS: [&str; 8] = [
+        "brakes",
+        "tires",
+        "lights",
+        "steering",
+        "wipers",
+        "mirrors",
+        "horn",
+        "seatbelts",
+    ];
+    v.map(|v| {
+        if ITEMS
+            .iter()
+            .any(|k| v.get(k).and_then(Value::as_str) == Some("ng"))
+        {
+            "ng"
+        } else {
+            "ok"
+        }
+    })
+}
+
 /// 点呼 1 件の中身
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Tenko {
@@ -143,6 +201,17 @@ pub struct Tenko {
     pub alcohol_result: Option<String>,
     pub alcohol_value: Option<f64>,
     pub manager_name: Option<String>,
+    pub self_declaration: SelfDeclaration,
+    /// "ok" | "ng" | null
+    pub daily_inspection: Option<&'static str>,
+    pub instruction: Option<String>,
+    pub report_vehicle_road_status: Option<String>,
+    pub report_driver_alternation: Option<String>,
+    pub report_no_report: Option<bool>,
+    pub temperature: Option<f64>,
+    pub systolic: Option<i32>,
+    pub diastolic: Option<i32>,
+    pub location: Option<String>,
 }
 
 /// 一番星の運行の様子 1 件
@@ -227,6 +296,16 @@ fn tenko(r: &TenkoRec) -> Tenko {
         alcohol_result: r.alcohol_result.clone(),
         alcohol_value: r.alcohol_value,
         manager_name: r.manager_name.clone(),
+        self_declaration: SelfDeclaration::of(r.self_declaration.as_ref()),
+        daily_inspection: inspection(r.daily_inspection.as_ref()),
+        instruction: r.instruction.clone(),
+        report_vehicle_road_status: r.report_vehicle_road_status.clone(),
+        report_driver_alternation: r.report_driver_alternation.clone(),
+        report_no_report: r.report_no_report,
+        temperature: r.temperature,
+        systolic: r.systolic,
+        diastolic: r.diastolic,
+        location: r.location.clone(),
     }
 }
 
@@ -475,7 +554,7 @@ impl IchibanStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::{json, Value};
+    use serde_json::json;
 
     fn id(n: u128) -> Uuid {
         Uuid::from_u128(n)
@@ -507,6 +586,16 @@ mod tests {
             alcohol_result: Some("pass".into()),
             alcohol_value: Some(0.0),
             manager_name: manager.map(Into::into),
+            self_declaration: None,
+            daily_inspection: None,
+            instruction: None,
+            report_vehicle_road_status: None,
+            report_driver_alternation: None,
+            report_no_report: None,
+            temperature: None,
+            systolic: None,
+            diastolic: None,
+            location: None,
         }
     }
 
@@ -674,6 +763,61 @@ mod tests {
         assert_eq!(to, at("2026-12-07T15:00:00Z"));
         assert!(is_source("ichiban_dept") && is_source("dtako_office"));
         assert!(!is_source("other") && !is_source(""));
+    }
+
+    #[test]
+    fn tenko_carries_record_columns() {
+        let full = TenkoRec {
+            self_declaration: Some(
+                json!({ "illness": false, "fatigue": true, "sleep_deprivation": "x" }),
+            ),
+            daily_inspection: Some(json!({ "brakes": "ok", "horn": "ng" })),
+            instruction: Some("安全運転".into()),
+            report_vehicle_road_status: Some("異常なし".into()),
+            report_driver_alternation: Some("なし".into()),
+            report_no_report: Some(true),
+            temperature: Some(36.4),
+            systolic: Some(120),
+            diastolic: Some(80),
+            location: Some("本社".into()),
+            ..rec(1, "pre_operation", "2026-12-06T21:00:00Z", None)
+        };
+        let v = serde_json::to_value(tenko(&full)).unwrap();
+        assert_eq!(
+            v,
+            json!({
+                "recorded_at": "2026-12-06T21:00:00Z",
+                "tenko_method": "対面点呼",
+                "alcohol_result": "pass",
+                "alcohol_value": 0.0,
+                "manager_name": null,
+                "self_declaration": { "illness": false, "fatigue": true, "sleep_deprivation": null },
+                "daily_inspection": "ng",
+                "instruction": "安全運転",
+                "report_vehicle_road_status": "異常なし",
+                "report_driver_alternation": "なし",
+                "report_no_report": true,
+                "temperature": 36.4,
+                "systolic": 120,
+                "diastolic": 80,
+                "location": "本社",
+            })
+        );
+        // 点検に ng が無ければ ok、記録が無ければ null。自己申告が無ければ 3 つとも null
+        let ok = TenkoRec {
+            daily_inspection: Some(json!({ "brakes": "ok", "tires": null })),
+            ..rec(1, "pre_operation", "2026-12-06T21:00:00Z", None)
+        };
+        assert_eq!(tenko(&ok).daily_inspection, Some("ok"));
+        let none = tenko(&rec(1, "pre_operation", "2026-12-06T21:00:00Z", None));
+        assert_eq!(none.daily_inspection, None);
+        let v = serde_json::to_value(&none).unwrap();
+        assert_eq!(
+            v["self_declaration"],
+            json!({ "illness": null, "fatigue": null, "sleep_deprivation": null })
+        );
+        assert_eq!(v["daily_inspection"], Value::Null);
+        assert_eq!(v["location"], Value::Null);
     }
 
     #[test]

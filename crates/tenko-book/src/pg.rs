@@ -62,7 +62,10 @@ pub mod sql {
     pub const RECORDS: &str = "SELECT r.employee_id, r.tenko_type, r.recorded_at, r.tenko_method, \
          r.alcohol_result, r.alcohol_value, \
          COALESCE(NULLIF(btrim(r.responsible_manager_name), ''), \
-             CASE WHEN j.id IS NULL THEN e.name ELSE j.judged_by_name END) \
+             CASE WHEN j.id IS NULL THEN e.name ELSE j.judged_by_name END), \
+         r.self_declaration::text, r.daily_inspection::text, r.instruction, \
+         r.report_vehicle_road_status, r.report_driver_alternation, r.report_no_report, \
+         r.temperature, r.systolic, r.diastolic, r.location \
          FROM alc_api.tenko_records r \
          LEFT JOIN alc_api.tenko_sessions s ON s.id = r.session_id AND s.tenant_id = r.tenant_id \
          LEFT JOIN alc_api.employees e ON e.id = s.manager_judgment_by AND e.tenant_id = r.tenant_id \
@@ -163,6 +166,11 @@ fn sources(rows: &[tokio_postgres::Row]) -> Vec<Source> {
         .collect()
 }
 
+/// JSONB を text で読んだものを JSON に戻す (NULL・読めないものは `None`)
+fn json(text: Option<String>) -> Option<serde_json::Value> {
+    serde_json::from_str(&text?).ok()
+}
+
 /// 点呼簿の材料を読む (transaction の中)
 async fn read_book(
     tx: &TenantTx<'_>,
@@ -206,6 +214,16 @@ async fn read_book(
                 alcohol_result: r.get(4),
                 alcohol_value: r.get(5),
                 manager_name: r.get(6),
+                self_declaration: json(r.get(7)),
+                daily_inspection: json(r.get(8)),
+                instruction: r.get(9),
+                report_vehicle_road_status: r.get(10),
+                report_driver_alternation: r.get(11),
+                report_no_report: r.get(12),
+                temperature: r.get(13),
+                systolic: r.get(14),
+                diastolic: r.get(15),
+                location: r.get(16),
             })
             .collect(),
         operations: operations

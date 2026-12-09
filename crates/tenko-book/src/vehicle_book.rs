@@ -305,6 +305,16 @@ mod tests {
             alcohol_result: None,
             alcohol_value: None,
             manager_name: None,
+            self_declaration: None,
+            daily_inspection: None,
+            instruction: None,
+            report_vehicle_road_status: None,
+            report_driver_alternation: None,
+            report_no_report: None,
+            temperature: None,
+            systolic: None,
+            diastolic: None,
+            location: None,
         }
     }
 
