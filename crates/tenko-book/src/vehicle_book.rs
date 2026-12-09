@@ -31,6 +31,11 @@
 //! - 電子車検証の登録年月日 ([`crate::carins`]): 車両の名前と登録番号が結び付き、登録日が読める車両は、date が登録日より前なら
 //!   どこにも載せない (営業所の表にも `unplaced_vehicle_count` にも。その日の運行は前の車のものなので、乗務員は所属未確定へ)。
 //!   結び付かない・日が読めない車両は今どおり載せる。車両の行に `registered_on` を付ける
+//! - 運行をまとめる (手書き `merge:<運行NO>` の status が `{text: "merge"}`、[`group_ops`]): その運行 B を、同じ車両・同じ乗務員の
+//!   直前の運行 A の行にまとめる (3 つ以上も連鎖する)。直前 = 車両の運行の並びで B の前の運行で、かつ乗務員の運行の並び
+//!   (どの車両でも) で B の前の運行。どちらかが違えばまとめない。まとめた行は `operations` = [A, B, …]、出庫 = A、
+//!   帰庫 = 最後の運行、明細は合わせ、乗務前・乗務後は A の出庫〜最後の帰庫で選び直す (間の点呼は他へ)。`row_key` = A なので
+//!   B の行の手書きは出ない。借りた点呼は乗務前 = A、乗務後 = 最後の運行の運行NO のものが効く
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -47,7 +52,8 @@ use crate::book::{
 };
 use crate::carins::{shown_on, Registrations};
 use crate::entry::{
-    latest, BookEntry, EntryValue, RowEntries, ADDED_PREFIX, ADDED_ROW_PREFIX, NOTICE_PREFIX,
+    latest, BookEntry, EntryValue, RowEntries, ADDED_PREFIX, ADDED_ROW_PREFIX, MERGE_PREFIX,
+    MERGE_TEXT, NOTICE_PREFIX,
 };
 
 /// 運行を拾う幅 (日): 始業が date の この日数前の 00:00 以降の運行だけを見る
@@ -166,8 +172,9 @@ pub enum CrewSource {
     Ichiban,
 }
 
-/// 車両の行 1 つ (デジタコの運行 1 件、または一番星だけの乗務員 1 人): `/book` と同じ [`Row`] (出庫・帰庫はその運行のもの) に、
-/// 行の出どころと、その行の運行 (デジタコの行は 1 件・一番星だけの行は空。欄は配列のまま) を付けたもの
+/// 車両の行 1 つ (デジタコの運行 1 件 (まとめた運行は複数件)、または一番星だけの乗務員 1 人): `/book` と同じ [`Row`]
+/// (出庫・帰庫はその運行のもの。まとめた行は最初の出庫〜最後の帰庫) に、行の出どころと、その行の運行
+/// (デジタコの行は 1 件・まとめた行は 2 件以上 (出庫の順)・一番星だけの行は空) を付けたもの
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CrewRow {
     #[serde(flatten)]
@@ -296,8 +303,70 @@ pub struct CarinsStats {
     pub hidden: usize,
 }
 
-/// 車両の行 1 つの材料: (乗務員, 運行 (一番星だけの行は無し), 一番星の明細)
-type Entry<'a> = (Uuid, Option<&'a DtakoOp>, Vec<Trip>);
+/// 車両の行 1 つの材料: (乗務員, 運行 (出庫の順。まとめた行は複数・一番星だけの行は空), 一番星の明細)
+type Entry<'a> = (Uuid, Vec<&'a DtakoOp>, Vec<Trip>);
+
+/// まとめる運行の運行NO (`merge:<運行NO>` の最新の status の text が [`MERGE_TEXT`] のもの)
+fn merged_unko_nos(entries: &[BookEntry]) -> HashSet<String> {
+    latest(entries)
+        .into_iter()
+        .filter_map(|(key, r)| {
+            let text = r.status?.content.get("text")?.as_str()? == MERGE_TEXT;
+            key.strip_prefix(MERGE_PREFIX)
+                .filter(|_| text)
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+/// 乗務員ごとの運行の並び (どの車両でも、出庫の順) で、(乗務員, 運行NO) → その前の運行の運行NO
+fn driver_prev<'a>(ops: &HashMap<Uuid, Vec<&'a DtakoOp>>) -> HashMap<(Uuid, &'a str), &'a str> {
+    let mut prev = HashMap::new();
+    for (driver, mine) in ops {
+        let mut mine = mine.clone();
+        mine.sort_by(|a, b| op_key(a).cmp(&op_key(b)));
+        for w in mine.windows(2) {
+            prev.insert((*driver, w[1].unko_no.as_str()), w[0].unko_no.as_str());
+        }
+    }
+    prev
+}
+
+/// 車両の運行 (出庫の順) を行に分ける: 1 件 = 1 行。ただし `merged` に在る運行 B は、車両の並びで B の前の運行
+/// (運行NO が B と違うもののうち最後。2 人乗務の相方は飛ばす) を同じ乗務員が持ち、かつその乗務員の並びでも B の前の運行が
+/// それなら、その運行の行 (もうまとめた行ならその行) に足す
+fn group_ops<'a>(
+    mine: &[&'a DtakoOp],
+    merged: &HashSet<String>,
+    prev: &HashMap<(Uuid, &str), &str>,
+) -> Vec<(Uuid, Vec<&'a DtakoOp>)> {
+    let mut rows: Vec<(Uuid, Vec<&DtakoOp>)> = vec![];
+    let mut row_of: HashMap<(Uuid, &str), usize> = HashMap::new();
+    for (i, o) in mine.iter().enumerate() {
+        let before = mine[..i]
+            .iter()
+            .rev()
+            .find(|p| p.unko_no != o.unko_no)
+            .map(|p| p.unko_no.as_str());
+        let into = before
+            .filter(|b| {
+                merged.contains(&o.unko_no) && prev.get(&(o.driver_id, &*o.unko_no)) == Some(b)
+            })
+            .and_then(|b| row_of.get(&(o.driver_id, b)).copied());
+        let at = match into {
+            Some(at) => {
+                rows[at].1.push(o);
+                at
+            }
+            None => {
+                rows.push((o.driver_id, vec![o]));
+                rows.len() - 1
+            }
+        };
+        row_of.insert((o.driver_id, &o.unko_no), at);
+    }
+    rows
+}
 
 /// 車両の点呼簿を組み立てる
 pub fn build(date: NaiveDate, db: &DbVehicleBook, ichiban: Option<&Ichiban>) -> VehicleBook {
@@ -340,6 +409,9 @@ pub fn build(date: NaiveDate, db: &DbVehicleBook, ichiban: Option<&Ichiban>) -> 
         }
     }
 
+    // 運行をまとめる材料 (手書きの merge: と、乗務員ごとの運行の並び)
+    let merged = merged_unko_nos(&db.entries);
+    let prev = driver_prev(&ops);
     // その日に掛かる運行を車両ごとに (employees に居ない乗務員の運行は ByEmployee が捨てている)
     let mut vehicle_ops: HashMap<Uuid, Vec<&DtakoOp>> = HashMap::new();
     for o in ops.values().flatten() {
@@ -372,23 +444,23 @@ pub fn build(date: NaiveDate, db: &DbVehicleBook, ichiban: Option<&Ichiban>) -> 
         })
         .collect();
 
-    // 車両ごとの行の材料: (乗務員, 運行 (一番星だけの行は無し), 明細)。運行 1 件 = 1 行
+    // 車両ごとの行の材料: (乗務員, 運行 (一番星だけの行は空), 明細)。運行 1 件 = 1 行 (まとめた運行は 1 行に)
     let mut entries: Vec<Vec<Entry>> = placed
         .iter()
         .flat_map(|(_, vehicles)| vehicles)
         .map(|v| {
             let mut mine = vehicle_ops.remove(&v.id).unwrap_or_default();
             mine.sort_by(|a, b| op_key(a).cmp(&op_key(b)));
-            let mut rows: Vec<_> = mine
+            let mut rows: Vec<Entry> = group_ops(&mine, &merged, &prev)
                 .into_iter()
-                .map(|o| (o.driver_id, Some(o), vec![]))
+                .map(|(d, ops)| (d, ops, vec![]))
                 .collect();
             // 明細は同じ乗務員の最初の行へ。デジタコの行が無ければ一番星だけの行
             let trips = vehicle_trips.get(&ichiban_vehicle_code(&v.vehicle_cd));
             for (driver_id, t) in trips.cloned().unwrap_or_default() {
                 match rows.iter_mut().find(|(d, _, _)| *d == driver_id) {
                     Some(row) => row.2 = t,
-                    None => rows.push((driver_id, None, t)),
+                    None => rows.push((driver_id, vec![], t)),
                 }
             }
             // 前の日の明細: 同じ乗務員の最初の行、居なければ車両の最初の行へ。車両に行が無ければ捨てる
@@ -425,7 +497,7 @@ pub fn build(date: NaiveDate, db: &DbVehicleBook, ichiban: Option<&Ichiban>) -> 
     let mut made: HashMap<(usize, usize), Row> = HashMap::new();
     for (driver_id, mut at) in by_driver {
         at.sort_by_key(|&(vi, ri)| {
-            let op = entries[vi][ri].1;
+            let op = entries[vi][ri].1.first().copied();
             (op.is_none(), op.map(op_key), vi)
         });
         let slots = at
@@ -433,8 +505,8 @@ pub fn build(date: NaiveDate, db: &DbVehicleBook, ichiban: Option<&Ichiban>) -> 
             .map(|&(vi, ri)| {
                 let (_, op, trips) = &mut entries[vi][ri];
                 Slot {
-                    garage_out_at: op.and_then(op_start),
-                    garage_in_at: op.and_then(op_end),
+                    garage_out_at: op.first().and_then(|o| op_start(o)),
+                    garage_in_at: op.last().and_then(|o| op_end(o)),
                     trips: std::mem::take(trips),
                 }
             })
@@ -451,12 +523,12 @@ pub fn build(date: NaiveDate, db: &DbVehicleBook, ichiban: Option<&Ichiban>) -> 
             .filter_map(|(ri, (_, op, _))| {
                 Some(CrewRow {
                     row: made.remove(&(vi, ri))?,
-                    source: if op.is_some() {
-                        CrewSource::Dtako
-                    } else {
+                    source: if op.is_empty() {
                         CrewSource::Ichiban
+                    } else {
+                        CrewSource::Dtako
                     },
-                    operations: op.map(operation).into_iter().collect(),
+                    operations: op.into_iter().map(operation).collect(),
                     pre_link: None,
                     post_link: None,
                     row_key: String::new(),
@@ -552,7 +624,8 @@ pub fn build(date: NaiveDate, db: &DbVehicleBook, ichiban: Option<&Ichiban>) -> 
 }
 
 /// 手で借りた点呼を行に当てる。(運行NO, 乗務員, 欄) ごとに `created_at` が最新の 1 行だけが効く
-/// (同じ時刻なら入力の後のもの)。当てるのはデジタコの行 (運行NO がある行) だけ。
+/// (同じ時刻なら入力の後のもの)。当てるのはデジタコの行 (運行NO がある行) だけ。まとめた行は、乗務前 = 最初の運行・
+/// 乗務後 = 最後の運行の運行NO で引く。
 /// - 点呼があり、その乗務員のその日の記録に在る → その欄を置き換えて `*_link` を付ける。元の自動の点呼は
 ///   その行の `others` へ (時刻順)。出どころ (`source_*`) は置き換える前に、その点呼が pre・post に入っていた行
 /// - 点呼が NULL・その日の記録に無い → 自動のまま
@@ -568,14 +641,19 @@ pub fn apply_links(offices: &mut [OfficeVehicles], links: &[TenkoLink], records:
             latest.insert(key, l);
         }
     }
-    // 自動で pre・post に入っていた点呼 → (車両, 運行NO)
+    // 自動で pre・post に入っていた点呼 → (車両, 運行NO (乗務前 = 最初の運行・乗務後 = 最後の運行))
     let mut auto: HashMap<Uuid, (Option<String>, Option<String>)> = HashMap::new();
     for v in offices.iter().flat_map(|o| &o.vehicles) {
         for c in &v.crews {
-            let unko = c.operations.first().map(|o| o.unko_no.clone());
-            for t in c.row.pre.iter().chain(&c.row.post) {
-                auto.entry(t.id)
-                    .or_insert_with(|| (Some(v.vehicle_cd.clone()), unko.clone()));
+            let unko = |o: Option<&Operation>| o.map(|o| o.unko_no.clone());
+            for (t, unko) in [
+                (&c.row.pre, unko(c.operations.first())),
+                (&c.row.post, unko(c.operations.last())),
+            ] {
+                if let Some(t) = t {
+                    auto.entry(t.id)
+                        .or_insert_with(|| (Some(v.vehicle_cd.clone()), unko));
+                }
             }
         }
     }
@@ -585,10 +663,11 @@ pub fn apply_links(offices: &mut [OfficeVehicles], links: &[TenkoLink], records:
         .flat_map(|o| o.vehicles.iter_mut())
         .flat_map(|v| v.crews.iter_mut())
     {
-        let Some(unko) = c.operations.first().map(|o| o.unko_no.clone()) else {
+        let (Some(first), Some(last)) = (c.operations.first(), c.operations.last()) else {
             continue;
         };
-        for kind in [LinkKind::Pre, LinkKind::Post] {
+        let (first, last) = (first.unko_no.clone(), last.unko_no.clone());
+        for (kind, unko) in [(LinkKind::Pre, &first), (LinkKind::Post, &last)] {
             let Some(l) = latest.get(&(unko.as_str(), c.row.employee_id, kind)) else {
                 continue;
             };
@@ -2101,5 +2180,260 @@ mod tests {
         );
         assert_eq!(offices[1].added_rows[0].vehicle_label, "");
         assert!(offices[0].notice.is_none() && offices[0].added_rows.is_empty());
+    }
+
+    /// 手書き 1 行 (`created_at` は時刻だけ変える)
+    fn book_entry(
+        row: &str,
+        slot: crate::entry::EntrySlot,
+        c: Option<Value>,
+        created: &str,
+    ) -> BookEntry {
+        BookEntry {
+            row_key: row.into(),
+            slot,
+            entry_key: String::new(),
+            content: c,
+            reason: "分けない運行".into(),
+            changed_by_name: "管理者甲".into(),
+            created_at: at(created),
+        }
+    }
+
+    fn merge(unko: &str, on: bool, created: &str) -> BookEntry {
+        book_entry(
+            &format!("merge:{unko}"),
+            crate::entry::EntrySlot::Status,
+            on.then(|| json!({ "text": "merge" })),
+            created,
+        )
+    }
+
+    fn unko_nos(c: &CrewRow) -> Vec<&str> {
+        c.operations.iter().map(|o| o.unko_no.as_str()).collect()
+    }
+
+    const M_A: &str = "U1-2026-12-08T06:00:00Z";
+    const M_B: &str = "U1-2026-12-08T10:20:00Z";
+    const M_C: &str = "U1-2026-12-08T13:30:00Z";
+
+    /// 佐藤 (車 040): 始業点呼 11 (05:50) → A (06:00〜10:00) → 14 乗務後 (10:05)・13 区別なし (10:10)・15 乗務前 (10:15) →
+    /// B (10:20〜13:00) → 16 乗務後 (13:10)・17 乗務前 (13:20) → C (13:30〜15:00) → 終業点呼 12 (15:10)。
+    /// 一番星の明細 1 件。A と B に手書きの乗務員
+    fn merge_db(merges: Vec<BookEntry>) -> DbVehicleBook {
+        use crate::entry::EntrySlot;
+        let t = |h: &str| Some(format!("2026-12-08T{h}:00Z"));
+        let r = |out: &str, back: &str| run(1, 501, t(out).as_deref(), t(back).as_deref());
+        let with_id = |n: u128, r: TenkoRec| TenkoRec { id: id(n), ..r };
+        let mut db = multi_day_db(
+            vec![
+                r("13:30", "15:00"),
+                r("06:00", "10:00"),
+                r("10:20", "13:00"),
+            ],
+            vec![
+                with_id(11, jst(1, "pre_operation", "2026-12-08T05:50:00Z")),
+                with_id(14, jst(1, "post_operation", "2026-12-08T10:05:00Z")),
+                with_id(13, jst(1, "normal", "2026-12-08T10:10:00Z")),
+                with_id(15, jst(1, "pre_operation", "2026-12-08T10:15:00Z")),
+                with_id(16, jst(1, "post_operation", "2026-12-08T13:10:00Z")),
+                with_id(17, jst(1, "pre_operation", "2026-12-08T13:20:00Z")),
+                with_id(12, jst(1, "post_operation", "2026-12-08T15:10:00Z")),
+            ],
+        );
+        db.entries = merges;
+        for (unko, name) in [(M_A, "佐藤 (A)"), (M_B, "佐藤 (B)")] {
+            db.entries.push(book_entry(
+                unko,
+                EntrySlot::Crew,
+                Some(json!({ "name": name })),
+                "2026-12-08T00:00:00Z",
+            ));
+        }
+        db
+    }
+
+    fn pre_post(c: &CrewRow) -> (Option<Uuid>, Option<Uuid>) {
+        (
+            c.row.pre.as_ref().map(|t| t.id),
+            c.row.post.as_ref().map(|t| t.id),
+        )
+    }
+
+    /// merge: で同じ乗務員・同じ車両の続く運行を 1 行にまとめる (3 つも連鎖)。出庫 = 最初・帰庫 = 最後・
+    /// 乗務前・乗務後は選び直し、間の点呼は他へ。row_key は最初の運行で、後ろの運行の手書きは出ない
+    #[test]
+    fn merged_operations_make_one_row() {
+        let ichiban = Ichiban {
+            trips: vec![trip("101", "40", "得意先甲")],
+            ..Ichiban::default()
+        };
+        // 既定は分ける (merge: が無い・最新が NULL・text が merge でない)
+        let db = merge_db(vec![
+            merge(M_B, true, "2026-12-08T01:00:00Z"),
+            merge(M_B, false, "2026-12-08T02:00:00Z"),
+            book_entry(
+                &format!("merge:{M_C}"),
+                crate::entry::EntrySlot::Status,
+                Some(json!({ "text": "休車" })),
+                "2026-12-08T01:00:00Z",
+            ),
+        ]);
+        let book = build(day(), &db, Some(&ichiban));
+        let crews = &book.offices[0].vehicles[0].crews;
+        let got: Vec<_> = crews.iter().map(unko_nos).collect();
+        assert_eq!(got, [vec![M_A], vec![M_B], vec![M_C]]);
+
+        // A・B・C をまとめる
+        let db = merge_db(vec![
+            merge(M_B, true, "2026-12-08T01:00:00Z"),
+            merge(M_C, true, "2026-12-08T01:00:00Z"),
+        ]);
+        let book = build(day(), &db, Some(&ichiban));
+        let crews = &book.offices[0].vehicles[0].crews;
+        assert_eq!(crews.len(), 1);
+        let c = &crews[0];
+        assert_eq!(unko_nos(c), [M_A, M_B, M_C]);
+        assert_eq!(c.source, CrewSource::Dtako);
+        assert_eq!(
+            (c.row.garage_out_at, c.row.garage_in_at),
+            (
+                Some(at("2026-12-08T06:00:00Z")),
+                Some(at("2026-12-08T15:00:00Z"))
+            )
+        );
+        assert_eq!(pre_post(c), (Some(id(11)), Some(id(12))));
+        assert_eq!(ids(&c.row.others), [id(14), id(13), id(15), id(16), id(17)]);
+        assert_eq!(customers(&c.row), ["得意先甲"]);
+        assert_eq!(c.row_key, M_A);
+        assert_eq!(
+            c.entries.crew.as_ref().map(|e| &e.content),
+            Some(&json!({ "name": "佐藤 (A)" }))
+        );
+        assert!(book.unassigned.is_empty());
+        // 応答: operations は出庫の順に 3 件
+        let crew = serde_json::to_value(c).unwrap();
+        assert_eq!(crew["operations"].as_array().unwrap().len(), 3);
+        assert_eq!(crew["operations"][2]["unko_no"], M_C);
+        assert_eq!(crew["garage_in_at"], "2026-12-08T15:00:00Z");
+
+        // B だけまとめる: [A+B] と [C]。点呼は行ごとに選び直す
+        let db = merge_db(vec![merge(M_B, true, "2026-12-08T01:00:00Z")]);
+        let book = build(day(), &db, Some(&ichiban));
+        let crews = &book.offices[0].vehicles[0].crews;
+        let got: Vec<_> = crews.iter().map(unko_nos).collect();
+        assert_eq!(got, [vec![M_A, M_B], vec![M_C]]);
+        assert_eq!(crews[0].row.garage_in_at, Some(at("2026-12-08T13:00:00Z")));
+        assert_eq!(pre_post(&crews[0]), (Some(id(11)), Some(id(16))));
+        assert_eq!(ids(&crews[0].row.others), [id(14), id(13), id(15)]);
+        assert_eq!(pre_post(&crews[1]), (Some(id(17)), Some(id(12))));
+        assert_eq!(crews[1].row_key, M_C);
+    }
+
+    /// まとめた行の借りた点呼: 乗務前は最初の運行・乗務後は最後の運行の運行NO のものが効く (間の運行のものは効かない)
+    #[test]
+    fn merged_row_borrows_by_first_and_last_operation() {
+        let mut db = merge_db(vec![
+            merge(M_B, true, "2026-12-08T01:00:00Z"),
+            merge(M_C, true, "2026-12-08T01:00:00Z"),
+        ]);
+        db.links = vec![
+            link(M_A, LinkKind::Pre, Some(15), "2026-12-08T06:00:00Z"),
+            link(M_B, LinkKind::Pre, Some(17), "2026-12-08T06:00:00Z"),
+            link(M_B, LinkKind::Post, Some(16), "2026-12-08T06:00:00Z"),
+            link(M_C, LinkKind::Post, Some(14), "2026-12-08T06:00:00Z"),
+        ];
+        let book = build(day(), &db, None);
+        let c = &book.offices[0].vehicles[0].crews[0];
+        assert_eq!(pre_post(c), (Some(id(15)), Some(id(14))));
+        // 元の自動の点呼 (11・12) は他へ、借りた点呼 (15・14) は他から消える
+        assert_eq!(ids(&c.row.others), [id(11), id(13), id(16), id(17), id(12)]);
+        assert_eq!(
+            c.pre_link.as_ref().map(|l| l.source_unko_no.clone()),
+            Some(None)
+        );
+        assert!(c.post_link.is_some());
+
+        // 自動の乗務後の出どころは最後の運行の運行NO
+        let mut db = merge_db(vec![merge(M_B, true, "2026-12-08T01:00:00Z")]);
+        db.links = vec![link(M_C, LinkKind::Pre, Some(16), "2026-12-08T06:00:00Z")];
+        let book = build(day(), &db, None);
+        let crews = &book.offices[0].vehicles[0].crews;
+        assert_eq!(pre_post(&crews[1]).0, Some(id(16)));
+        let l = crews[1].pre_link.as_ref().unwrap();
+        assert_eq!(
+            (l.source_vehicle_cd.as_deref(), l.source_unko_no.as_deref()),
+            (Some("040"), Some(M_B))
+        );
+    }
+
+    /// 直前の運行が別の乗務員 (車両の並び)・別の車両 (乗務員の並び)・無いときは、merge: があってもまとめない
+    #[test]
+    fn merge_needs_the_same_driver_and_vehicle_just_before() {
+        let t = |h: &str| Some(format!("2026-12-08T{h}:00Z"));
+        let r = |driver, vehicle, out: &str, back: &str| {
+            run(driver, vehicle, t(out).as_deref(), t(back).as_deref())
+        };
+        let db = DbVehicleBook {
+            entries: [
+                // 佐藤 B: 車 040 の前は佐藤 A だが、佐藤の前は車 7 の Y
+                "U1-2026-12-08T10:00:00Z",
+                // 田中 X: 車 040 の前は佐藤 B
+                "U4-2026-12-08T11:10:00Z",
+                // 佐藤 C: 佐藤の前は B だが、車 040 の前は田中 X
+                "U1-2026-12-08T12:00:00Z",
+                // 佐藤 A: 前の運行が無い
+                "U1-2026-12-08T06:00:00Z",
+            ]
+            .into_iter()
+            .map(|u| merge(u, true, "2026-12-08T01:00:00Z"))
+            .collect(),
+            ..multi_day_db(
+                vec![
+                    r(1, 501, "06:00", "08:00"),
+                    r(1, 503, "08:30", "09:00"),
+                    r(1, 501, "10:00", "11:00"),
+                    r(4, 501, "11:10", "11:50"),
+                    r(1, 501, "12:00", "13:00"),
+                ],
+                vec![],
+            )
+        };
+        let book = build(day(), &db, None);
+        let v = &book.offices[0].vehicles;
+        let rows = |n: usize| -> Vec<Vec<&str>> { v[n].crews.iter().map(unko_nos).collect() };
+        assert_eq!(rows(0).len(), 4);
+        assert!(rows(0).iter().all(|r| r.len() == 1));
+        assert_eq!(rows(1), [vec!["U1-2026-12-08T08:30:00Z"]]);
+    }
+
+    /// 2 人乗務 (同じ運行NO を 2 人が持つ): 相方の同じ運行は飛ばして直前を見るので、2 人ともまとまる
+    #[test]
+    fn two_crew_operations_merge_for_both() {
+        let t = |h: &str| Some(format!("2026-12-08T{h}:00Z"));
+        let r = |driver, unko: &str, out: &str, back: &str| DtakoOp {
+            unko_no: unko.into(),
+            ..run(driver, 501, t(out).as_deref(), t(back).as_deref())
+        };
+        let db = DbVehicleBook {
+            entries: vec![merge("Q", true, "2026-12-08T01:00:00Z")],
+            ..multi_day_db(
+                vec![
+                    r(1, "P", "06:00", "10:00"),
+                    r(4, "P", "06:00", "10:00"),
+                    r(1, "Q", "10:20", "12:00"),
+                    r(4, "Q", "10:20", "12:00"),
+                ],
+                vec![],
+            )
+        };
+        let book = build(day(), &db, None);
+        let crews = &book.offices[0].vehicles[0].crews;
+        let got: Vec<_> = crews
+            .iter()
+            .map(|c| (c.row.name.as_str(), unko_nos(c)))
+            .collect();
+        assert_eq!(got, [("佐藤", vec!["P", "Q"]), ("田中", vec!["P", "Q"])]);
+        assert!(crews.iter().all(|c| c.row_key == "P"));
     }
 }

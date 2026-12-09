@@ -8,6 +8,8 @@
 //! - 営業所の表の行 ([`check_row_key`] が鍵の形を検める): 本日の伝達事項 = `notice:<office_id>` の status /
 //!   手で足した車両の行の定義 = `added-row:<office_id>:<uuid>` の status (`{text: 車番}`。消す = NULL) /
 //!   その行の欄 = `added:<office_id>:<uuid>`。uuid は画面が振る。どちらもハイフン付き小文字の UUID
+//! - 運行をまとめる ([`MERGE_PREFIX`]): `merge:<運行NO>` の status に `{text: "merge"}` = その運行を、同じ車両・同じ乗務員の
+//!   直前の運行の行にまとめる。NULL = 分ける (既定)。content の形は [`check_merge`] も検める
 
 use std::collections::HashMap;
 
@@ -58,6 +60,11 @@ pub const ADDED_ROW_PREFIX: &str = "added-row:";
 /// 手で足した行の欄の鍵の接頭辞 (`added:<office_id>:<uuid>`)
 pub const ADDED_PREFIX: &str = "added:";
 
+/// 運行をまとめる鍵の接頭辞 (`merge:<運行NO>`)
+pub const MERGE_PREFIX: &str = "merge:";
+/// 運行をまとめる鍵の status の text
+pub const MERGE_TEXT: &str = "merge";
+
 /// ハイフン付き小文字の UUID 1 つ (`Uuid` の表示と同じ形。営業所の id と突き合わせるため、ほかの書き方は通さない)
 fn is_uuid(s: &str) -> bool {
     Uuid::try_parse(s).is_ok_and(|u| u.to_string() == s)
@@ -71,6 +78,7 @@ fn is_uuid_pair(s: &str) -> bool {
 
 /// 営業所の表の行の鍵 (`notice:`・`added-row:`・`added:` で始まるもの) の形と欄を確かめる (違えば "invalid_row_key")。
 /// `notice:<UUID>` と `added-row:<UUID>:<UUID>` は status だけ、`added:<UUID>:<UUID>` はどの欄でも。
+/// `merge:<運行NO>` は status だけで、運行NO は空でなくコロンを含まない。
 /// それ以外の鍵 (運行NO・`vehicle:`・`ichiban:`) は検めない
 pub fn check_row_key(row_key: &str, slot: EntrySlot) -> Result<(), &'static str> {
     let ok = if let Some(rest) = row_key.strip_prefix(NOTICE_PREFIX) {
@@ -79,6 +87,8 @@ pub fn check_row_key(row_key: &str, slot: EntrySlot) -> Result<(), &'static str>
         slot == EntrySlot::Status && is_uuid_pair(rest)
     } else if let Some(rest) = row_key.strip_prefix(ADDED_PREFIX) {
         is_uuid_pair(rest)
+    } else if let Some(rest) = row_key.strip_prefix(MERGE_PREFIX) {
+        slot == EntrySlot::Status && !rest.is_empty() && !rest.contains(':')
     } else {
         true
     };
@@ -86,6 +96,18 @@ pub fn check_row_key(row_key: &str, slot: EntrySlot) -> Result<(), &'static str>
         Ok(())
     } else {
         Err("invalid_row_key")
+    }
+}
+
+/// `merge:` の鍵の content は NULL か `{text: "merge"}` だけ (違えば "invalid_content")。ほかの鍵は検めない。
+/// [`check_content`] で整えた後の content を渡す
+pub fn check_merge(row_key: &str, content: Option<&Value>) -> Result<(), &'static str> {
+    let ok = !row_key.starts_with(MERGE_PREFIX)
+        || content.is_none_or(|c| c.get("text").and_then(Value::as_str) == Some(MERGE_TEXT));
+    if ok {
+        Ok(())
+    } else {
+        Err("invalid_content")
     }
 }
 
@@ -368,6 +390,27 @@ mod tests {
         bad(&format!("added:{O}"), Pre);
         bad(&format!("added:x:{U}"), Pre);
         bad(&format!("added:{O}:{U}:"), Mid);
+        // merge: は status だけ・運行NO は空でなくコロンを含まない
+        assert_eq!(check_row_key("merge:U2", Status), Ok(()));
+        bad("merge:U2", Pre);
+        bad("merge:U2", Crew);
+        bad("merge:", Status);
+        bad("merge:U2:x", Status);
+    }
+
+    #[test]
+    fn merge_content_is_only_merge_or_null() {
+        let text = |t: &str| json!({ "text": t });
+        assert_eq!(check_merge("merge:U2", Some(&text("merge"))), Ok(()));
+        assert_eq!(check_merge("merge:U2", None), Ok(()));
+        for c in [text("まとめる"), text("Merge"), json!({})] {
+            assert_eq!(check_merge("merge:U2", Some(&c)), Err("invalid_content"));
+        }
+        // ほかの鍵は検めない
+        assert_eq!(check_merge("U2", Some(&text("休車"))), Ok(()));
+        // 前後の空白は check_content が除く
+        let c = check_content(EntrySlot::Status, "", Some(text(" merge "))).unwrap();
+        assert_eq!(check_merge("merge:U2", c.as_ref()), Ok(()));
     }
 
     fn entry(row: &str, slot: EntrySlot, key: &str, c: Option<Value>, at: &str) -> BookEntry {
