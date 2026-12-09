@@ -15,6 +15,9 @@
 //! - 点呼の乗務前・乗務後は、その行の出庫・帰庫がその日の外 (何日もかかる運行の途中の日) か無い (一番星だけの行) なら種別で決める
 //! - 所属未確定: その日に点呼の記録・一番星の明細・デジタコの運行のどれかがある乗務員のうち、どの車両の乗務員にも
 //!   入らなかった人。運行が無い → `no_vehicle`、運行はあるが車両が営業所に載らない (車両の無い運行も) → `vehicle_unmapped`
+//! - 手で借りた点呼 ([`TenkoLink`]、migration 234 `tenko_book_tenko_links`): その日の (運行NO, 乗務員, 乗務前/乗務後) ごとの
+//!   最新の行が効く ([`apply_links`])。点呼があればその欄を置き換え (自動より手が優先)、`pre_link` / `post_link` を付ける。
+//!   点呼が NULL の行は借りるのをやめる (自動のまま)
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -25,8 +28,8 @@ use uuid::Uuid;
 
 use crate::book::{
     by_name, dtako_affiliations, dtako_day, ichiban_affiliation, make_row, make_rows, mapping,
-    op_end, op_start, sorted_offices, to_trip, ByEmployee, DbBook, DtakoOp, Ichiban, IchibanStatus,
-    Row, Slot, Trip, Unassigned, SOURCE_DTAKO_OFFICE,
+    op_end, op_start, sorted_offices, tenko, to_trip, ByEmployee, DbBook, DtakoOp, Ichiban,
+    IchibanStatus, Row, Slot, TenkoRec, Trip, Unassigned, SOURCE_DTAKO_OFFICE,
 };
 
 /// 運行を拾う幅 (日): 始業が date の この日数前の 00:00 以降の運行だけを見る
@@ -62,11 +65,57 @@ pub struct DtakoVehicle {
     pub office_cd: Option<String>,
 }
 
-/// DB から読んだ、車両の点呼簿の材料 (`/book` の材料 + 車両)
+/// DB から読んだ、車両の点呼簿の材料 (`/book` の材料 + 車両 + その日の手で借りた点呼)
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DbVehicleBook {
     pub book: DbBook,
     pub vehicles: Vec<DtakoVehicle>,
+    /// その日 (work_date) の tenko_book_tenko_links (並びは問わない。キーごとの最新は [`apply_links`] が選ぶ)
+    pub links: Vec<TenkoLink>,
+}
+
+/// 手で借りる欄 (tenko_book_tenko_links.kind)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkKind {
+    Pre,
+    Post,
+}
+
+impl LinkKind {
+    /// "pre" | "post" (それ以外は `None`)
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "pre" => Some(Self::Pre),
+            "post" => Some(Self::Post),
+            _ => None,
+        }
+    }
+}
+
+/// 手で借りた点呼 1 行 (tenko_book_tenko_links のうち、車両の点呼簿に要る列)
+#[derive(Debug, Clone, PartialEq)]
+pub struct TenkoLink {
+    pub unko_no: String,
+    pub employee_id: Uuid,
+    pub kind: LinkKind,
+    /// `None` = 借りるのをやめる
+    pub tenko_record_id: Option<Uuid>,
+    pub reason: String,
+    pub changed_by_name: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// 置き換えた欄に付ける、借りた点呼の出どころと記録
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LinkInfo {
+    /// その点呼が自動で入っていた行 (乗務前・乗務後の欄) の車両。どこにも入っていなければ null
+    pub source_vehicle_cd: Option<String>,
+    /// その行の運行NO (一番星だけの行・どこにも入っていなければ null)
+    pub source_unko_no: Option<String>,
+    pub reason: String,
+    pub changed_by_name: String,
+    pub created_at: DateTime<Utc>,
 }
 
 /// 一番星の車輌C の形にする: 前後の空白と先頭の 0 を除いて 4 桁にゼロ埋め (全部 0 なら "0000")。
@@ -103,6 +152,10 @@ pub struct CrewRow {
     pub row: Row,
     pub source: CrewSource,
     pub operations: Vec<Operation>,
+    /// pre を手で借りた点呼に置き換えたとき
+    pub pre_link: Option<LinkInfo>,
+    /// post を手で借りた点呼に置き換えたとき
+    pub post_link: Option<LinkInfo>,
 }
 
 /// 運行の並び: 出庫 (無ければ出発) の早い順。どちらも無ければ最後、同じなら運行NO 順
@@ -301,13 +354,15 @@ pub fn build(date: NaiveDate, db: &DbVehicleBook, ichiban: Option<&Ichiban>) -> 
                         CrewSource::Ichiban
                     },
                     operations: op.map(operation).into_iter().collect(),
+                    pre_link: None,
+                    post_link: None,
                 })
             })
             .collect();
         crews.sort_by(crew_order);
         crews
     });
-    let offices = placed
+    let mut offices: Vec<OfficeVehicles> = placed
         .into_iter()
         .map(|(o, vehicles)| OfficeVehicles {
             office_id: o.id,
@@ -325,6 +380,7 @@ pub fn build(date: NaiveDate, db: &DbVehicleBook, ichiban: Option<&Ichiban>) -> 
                 .collect(),
         })
         .collect();
+    apply_links(&mut offices, &db.links, &db.book.records);
 
     // 所属未確定: 点呼・デジタコ・一番星のどれかがあって、どの車両にも入らなかった人
     let mut driver_trips: HashMap<Uuid, Vec<Trip>> = HashMap::new();
@@ -377,6 +433,84 @@ pub fn build(date: NaiveDate, db: &DbVehicleBook, ichiban: Option<&Ichiban>) -> 
     }
 }
 
+/// 手で借りた点呼を行に当てる。(運行NO, 乗務員, 欄) ごとに `created_at` が最新の 1 行だけが効く
+/// (同じ時刻なら入力の後のもの)。当てるのはデジタコの行 (運行NO がある行) だけ。
+/// - 点呼があり、その乗務員のその日の記録に在る → その欄を置き換えて `*_link` を付ける。元の自動の点呼は
+///   その行の `others` へ (時刻順)。出どころ (`source_*`) は置き換える前に、その点呼が pre・post に入っていた行
+/// - 点呼が NULL・その日の記録に無い → 自動のまま
+/// - 借りた点呼は元の行にも出たまま (二重に出す)。どの行の `others` からも消す
+pub fn apply_links(offices: &mut [OfficeVehicles], links: &[TenkoLink], records: &[TenkoRec]) {
+    let mut latest: HashMap<(&str, Uuid, LinkKind), &TenkoLink> = HashMap::new();
+    for l in links {
+        let key = (l.unko_no.as_str(), l.employee_id, l.kind);
+        if latest
+            .get(&key)
+            .is_none_or(|p| l.created_at >= p.created_at)
+        {
+            latest.insert(key, l);
+        }
+    }
+    // 自動で pre・post に入っていた点呼 → (車両, 運行NO)
+    let mut auto: HashMap<Uuid, (Option<String>, Option<String>)> = HashMap::new();
+    for v in offices.iter().flat_map(|o| &o.vehicles) {
+        for c in &v.crews {
+            let unko = c.operations.first().map(|o| o.unko_no.clone());
+            for t in c.row.pre.iter().chain(&c.row.post) {
+                auto.entry(t.id)
+                    .or_insert_with(|| (Some(v.vehicle_cd.clone()), unko.clone()));
+            }
+        }
+    }
+    let mut borrowed: HashSet<Uuid> = HashSet::new();
+    for c in offices
+        .iter_mut()
+        .flat_map(|o| o.vehicles.iter_mut())
+        .flat_map(|v| v.crews.iter_mut())
+    {
+        let Some(unko) = c.operations.first().map(|o| o.unko_no.clone()) else {
+            continue;
+        };
+        for kind in [LinkKind::Pre, LinkKind::Post] {
+            let Some(l) = latest.get(&(unko.as_str(), c.row.employee_id, kind)) else {
+                continue;
+            };
+            let Some(rec) = l.tenko_record_id.and_then(|id| {
+                records
+                    .iter()
+                    .find(|r| r.id == id && r.employee_id == c.row.employee_id)
+            }) else {
+                continue;
+            };
+            let (source_vehicle_cd, source_unko_no) =
+                auto.get(&rec.id).cloned().unwrap_or_default();
+            let info = LinkInfo {
+                source_vehicle_cd,
+                source_unko_no,
+                reason: l.reason.clone(),
+                changed_by_name: l.changed_by_name.clone(),
+                created_at: l.created_at,
+            };
+            let (slot, link) = match kind {
+                LinkKind::Pre => (&mut c.row.pre, &mut c.pre_link),
+                LinkKind::Post => (&mut c.row.post, &mut c.post_link),
+            };
+            if let Some(old) = slot.replace(tenko(rec)).filter(|old| old.id != rec.id) {
+                c.row.others.push(old);
+            }
+            *link = Some(info);
+            borrowed.insert(rec.id);
+        }
+        c.row.others.sort_by_key(|t| t.recorded_at);
+    }
+    for c in offices
+        .iter_mut()
+        .flat_map(|o| o.vehicles.iter_mut())
+        .flat_map(|v| v.crews.iter_mut())
+    {
+        c.row.others.retain(|t| !borrowed.contains(&t.id));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,6 +542,7 @@ mod tests {
 
     fn rec(n: u128, ty: &str, t: &str) -> TenkoRec {
         TenkoRec {
+            id: Uuid::nil(),
             employee_id: id(n),
             tenko_type: ty.into(),
             recorded_at: at(t),
@@ -524,6 +659,7 @@ mod tests {
                 vehicle(502, "0012", Some("1")),
                 vehicle(505, "8", None),
             ],
+            links: vec![],
         }
     }
 
@@ -856,6 +992,7 @@ mod tests {
                 sources: vec![src(SOURCE_DTAKO_OFFICE, "1", 900)],
             },
             vehicles: vec![vehicle(501, "040", Some("1")), vehicle(503, "7", Some("1"))],
+            links: vec![],
         }
     }
 
@@ -1104,5 +1241,131 @@ mod tests {
             ]
         );
         assert!(book.unassigned.is_empty());
+    }
+
+    #[test]
+    fn link_kind_parses_two_values() {
+        assert_eq!(LinkKind::parse("pre"), Some(LinkKind::Pre));
+        assert_eq!(LinkKind::parse("post"), Some(LinkKind::Post));
+        assert_eq!(LinkKind::parse("normal"), None);
+        assert_eq!(serde_json::to_value(LinkKind::Post).unwrap(), "post");
+    }
+
+    const UNKO_A: &str = "U1-2026-12-08T06:00:00Z";
+    const UNKO_B: &str = "U1-2026-12-08T10:20:00Z";
+
+    /// 佐藤: 始業点呼 P (05:50) → A (車 040、06:00〜10:00) → B (車 7、10:20〜13:00、中に区別なし N 12:00) → 終業点呼 Q (13:30)。
+    /// 自動では A の pre = P・B の post = Q で、A の post・B の pre は空 (N は A の others)。車 7 には一番星だけの小林も
+    fn link_db(links: Vec<TenkoLink>) -> (DbVehicleBook, Ichiban) {
+        let t = |h: &str| Some(format!("2026-12-08T{h}:00Z"));
+        let with_id = |n: u128, r: TenkoRec| TenkoRec { id: id(n), ..r };
+        let mut db = multi_day_db(
+            vec![
+                run(1, 503, t("10:20").as_deref(), t("13:00").as_deref()),
+                run(1, 501, t("06:00").as_deref(), t("10:00").as_deref()),
+            ],
+            vec![
+                with_id(11, jst(1, "pre_operation", "2026-12-08T05:50:00Z")),
+                with_id(12, jst(1, "post_operation", "2026-12-08T13:30:00Z")),
+                with_id(13, jst(1, "normal", "2026-12-08T12:00:00Z")),
+            ],
+        );
+        db.book.employees.push(emp(9, "小林", Some("109")));
+        db.links = links;
+        let ichiban = Ichiban {
+            trips: vec![trip("109", "7", "得意先甲")],
+            ..Ichiban::default()
+        };
+        (db, ichiban)
+    }
+
+    fn link(unko: &str, kind: LinkKind, rec: Option<u128>, created: &str) -> TenkoLink {
+        TenkoLink {
+            unko_no: unko.into(),
+            employee_id: id(1),
+            kind,
+            tenko_record_id: rec.map(id),
+            reason: "中継".into(),
+            changed_by_name: "管理者甲".into(),
+            created_at: at(created),
+        }
+    }
+
+    fn ids(t: &[Tenko]) -> Vec<Uuid> {
+        t.iter().map(|x| x.id).collect()
+    }
+
+    #[test]
+    fn borrowed_tenko_replaces_the_slot_and_stays_in_its_row() {
+        let (db, ichiban) = link_db(vec![
+            // B の pre: 古い行は NULL、最新の行で A の始業点呼 P を借りる
+            link(UNKO_B, LinkKind::Pre, None, "2026-12-08T05:00:00Z"),
+            link(UNKO_B, LinkKind::Pre, Some(11), "2026-12-08T06:00:00Z"),
+            // B の post: 自動の Q を、どの pre・post にも入っていない N に置き換える (Q は B の others へ)
+            link(UNKO_B, LinkKind::Post, Some(13), "2026-12-08T06:00:00Z"),
+            // A の post: その日の記録に無い点呼 → 自動のまま
+            link(UNKO_A, LinkKind::Post, Some(99), "2026-12-08T06:00:00Z"),
+        ]);
+        let book = build(day(), &db, Some(&ichiban));
+        let v = &book.offices[0].vehicles;
+        let a = &v[0].crews[0];
+        let b = &v[1].crews[0];
+        assert_eq!(v[1].crews[1].row.name, "小林");
+        let pre_id = |c: &CrewRow| c.row.pre.as_ref().map(|t| t.id);
+        let post_id = |c: &CrewRow| c.row.post.as_ref().map(|t| t.id);
+
+        // A: pre の P はそのまま (二重に出す)。借りられた N は others から消える
+        assert_eq!((pre_id(a), post_id(a)), (Some(id(11)), None));
+        assert!(a.row.others.is_empty());
+        assert!(a.pre_link.is_none() && a.post_link.is_none());
+
+        // B: pre = P (出どころは A の車両と運行NO)・post = N (どこにも入っていなかった → null)。元の Q は others
+        assert_eq!((pre_id(b), post_id(b)), (Some(id(11)), Some(id(13))));
+        assert_eq!(ids(&b.row.others), [id(12)]);
+        assert_eq!(
+            b.pre_link,
+            Some(LinkInfo {
+                source_vehicle_cd: Some("040".into()),
+                source_unko_no: Some(UNKO_A.into()),
+                reason: "中継".into(),
+                changed_by_name: "管理者甲".into(),
+                created_at: at("2026-12-08T06:00:00Z"),
+            })
+        );
+        let post = b.post_link.as_ref().unwrap();
+        assert_eq!(
+            (&post.source_vehicle_cd, &post.source_unko_no),
+            (&None, &None)
+        );
+
+        // 応答では Row の欄と同じ階層に pre_link / post_link
+        let crew = serde_json::to_value(b).unwrap();
+        assert_eq!(crew["pre"]["id"], json!(id(11)));
+        assert_eq!(
+            crew["pre_link"],
+            json!({ "source_vehicle_cd": "040", "source_unko_no": UNKO_A, "reason": "中継",
+                    "changed_by_name": "管理者甲", "created_at": "2026-12-08T06:00:00Z" })
+        );
+        assert_eq!(serde_json::to_value(a).unwrap()["pre_link"], Value::Null);
+    }
+
+    #[test]
+    fn latest_null_link_stops_borrowing() {
+        let (db, ichiban) = link_db(vec![
+            link(UNKO_B, LinkKind::Pre, None, "2026-12-08T07:00:00Z"),
+            link(UNKO_B, LinkKind::Pre, Some(11), "2026-12-08T06:00:00Z"),
+            // 同じ時刻なら後の行
+            link(UNKO_A, LinkKind::Post, Some(13), "2026-12-08T06:00:00Z"),
+            link(UNKO_A, LinkKind::Post, None, "2026-12-08T06:00:00Z"),
+        ]);
+        let book = build(day(), &db, Some(&ichiban));
+        let v = &book.offices[0].vehicles;
+        let (a, b) = (&v[0].crews[0], &v[1].crews[0]);
+        // 自動の結果のまま
+        assert_eq!(a.row.pre.as_ref().map(|t| t.id), Some(id(11)));
+        assert!(a.row.post.is_none() && a.post_link.is_none());
+        assert_eq!(ids(&a.row.others), [id(13)]);
+        assert!(b.row.pre.is_none() && b.pre_link.is_none());
+        assert_eq!(b.row.post.as_ref().map(|t| t.id), Some(id(12)));
     }
 }

@@ -41,6 +41,8 @@ pub fn jst_day_range(date: NaiveDate) -> (DateTime<Utc>, DateTime<Utc>) {
 /// 点呼の記録 1 件 (tenko_records。manager_name は SQL で 責任者名 → 判定者 の順に寄せたもの)
 #[derive(Debug, Clone, PartialEq)]
 pub struct TenkoRec {
+    /// tenko_records.id (手で借りる点呼の指定に使う)
+    pub id: Uuid,
     pub employee_id: Uuid,
     pub tenko_type: String,
     pub recorded_at: DateTime<Utc>,
@@ -196,6 +198,8 @@ fn inspection(v: Option<&Value>) -> Option<&'static str> {
 /// 点呼 1 件の中身
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Tenko {
+    /// tenko_records.id (画面が借りる点呼を指すのに使う)
+    pub id: Uuid,
     pub recorded_at: DateTime<Utc>,
     pub tenko_method: String,
     pub alcohol_result: Option<String>,
@@ -291,8 +295,9 @@ pub struct Book {
     pub ichiban: IchibanStatus,
 }
 
-fn tenko(r: &TenkoRec) -> Tenko {
+pub(crate) fn tenko(r: &TenkoRec) -> Tenko {
     Tenko {
+        id: r.id,
         recorded_at: r.recorded_at,
         tenko_method: r.tenko_method.clone(),
         alcohol_result: r.alcohol_result.clone(),
@@ -739,6 +744,7 @@ mod tests {
 
     fn rec(n: u128, ty: &str, t: &str, manager: Option<&str>) -> TenkoRec {
         TenkoRec {
+            id: Uuid::nil(),
             employee_id: id(n),
             tenko_type: ty.into(),
             recorded_at: at(t),
@@ -948,6 +954,7 @@ mod tests {
         assert_eq!(
             v,
             json!({
+                "id": "00000000-0000-0000-0000-000000000000",
                 "recorded_at": "2026-12-06T21:00:00Z",
                 "tenko_method": "対面点呼",
                 "alcohol_result": "pass",

@@ -9,16 +9,17 @@
 //! 口のテストは [`Store`] の偽物を差す)。
 
 use alc_worker_db::{PgClient, TenantTx, TxOutput};
-use chrono::NaiveDate;
+use chrono::{DateTime, NaiveDate, Utc};
 use futures_util::future::BoxFuture;
 use futures_util::lock::Mutex;
+use serde::Serialize;
 use tokio_postgres::types::Type;
 use uuid::Uuid;
 
 use crate::book::{
     jst_day_range, office_order, DbBook, DtakoOp, Employee, Office, Source, TenkoRec,
 };
-use crate::vehicle_book::{running_range, DbVehicleBook, DtakoVehicle};
+use crate::vehicle_book::{running_range, DbVehicleBook, DtakoVehicle, LinkKind, TenkoLink};
 
 /// DB の失敗。中身は持たない (応答・ログに生のエラー文を出さない)
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -32,6 +33,41 @@ pub struct SourcesData {
     /// dtako_offices の (office_cd, office_name)。office_cd 順
     pub dtako_offices: Vec<(String, String)>,
     pub sources: Vec<Source>,
+}
+
+/// 手で借りる点呼の 1 行 (tenko_book_tenko_links へ足すもの。口で確かめ済み)
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct NewTenkoLink {
+    pub work_date: NaiveDate,
+    pub unko_no: String,
+    pub employee_id: Uuid,
+    pub kind: LinkKind,
+    pub tenko_record_id: Option<Uuid>,
+    pub reason: String,
+    pub previous_label: String,
+    pub changed_by_user_id: Uuid,
+    pub changed_by_name: String,
+}
+
+/// 手で借りた点呼の履歴の 1 行 (`GET /tenko-links`)
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TenkoLinkHistory {
+    /// "pre" | "post"
+    pub kind: String,
+    pub tenko_record_id: Option<Uuid>,
+    /// 借りた点呼の時刻 (NULL の行は null)
+    pub recorded_at: Option<DateTime<Utc>>,
+    pub reason: String,
+    pub previous_label: String,
+    pub changed_by_name: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// 点呼の記録の乗務員と時刻 (手で借りる点呼の確かめ用)
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TenkoRecordRef {
+    pub employee_id: Uuid,
+    pub recorded_at: DateTime<Utc>,
 }
 
 /// 口が使う DB の読み書き
@@ -54,6 +90,27 @@ pub trait Store: Send + Sync {
         source: String,
         code: String,
     ) -> BoxFuture<'_, Result<(), StoreError>>;
+    /// テナントの点呼の記録 1 件 (無ければ `Ok(None)`)
+    fn tenko_record(
+        &self,
+        tenant_id: Uuid,
+        id: Uuid,
+    ) -> BoxFuture<'_, Result<Option<TenkoRecordRef>, StoreError>>;
+    /// 手で借りる点呼を 1 行足す。`employee_id` がテナントの社員でなければ `Ok(None)` (何も書かない)。
+    /// 足せたら created_at
+    fn add_tenko_link(
+        &self,
+        tenant_id: Uuid,
+        link: NewTenkoLink,
+    ) -> BoxFuture<'_, Result<Option<DateTime<Utc>>, StoreError>>;
+    /// その行 (日・運行NO・乗務員) の手で借りた点呼の履歴 (新しい順)
+    fn tenko_links(
+        &self,
+        tenant_id: Uuid,
+        date: NaiveDate,
+        unko_no: String,
+        employee_id: Uuid,
+    ) -> BoxFuture<'_, Result<Vec<TenkoLinkHistory>, StoreError>>;
 }
 
 pub mod sql {
@@ -65,7 +122,7 @@ pub mod sql {
              CASE WHEN j.id IS NULL THEN e.name ELSE j.judged_by_name END), \
          r.self_declaration::text, r.daily_inspection::text, r.instruction, \
          r.report_vehicle_road_status, r.report_driver_alternation, r.report_no_report, \
-         r.temperature, r.systolic, r.diastolic, r.location \
+         r.temperature, r.systolic, r.diastolic, r.location, r.id \
          FROM alc_api.tenko_records r \
          LEFT JOIN alc_api.tenko_sessions s ON s.id = r.session_id AND s.tenant_id = r.tenant_id \
          LEFT JOIN alc_api.employees e ON e.id = s.manager_judgment_by AND e.tenant_id = r.tenant_id \
@@ -141,6 +198,35 @@ pub mod sql {
          (SELECT 1 FROM alc_api.tenko_offices WHERE tenant_id = $1 AND id = $4) \
          ON CONFLICT (tenant_id, source, code) DO UPDATE SET office_id = EXCLUDED.office_id";
 
+    /// その日の手で借りた点呼 ($1 tenant_id / $2 work_date)。(運行NO, 乗務員, 欄) ごとの最新の 1 行
+    pub const LINKS: &str = "SELECT DISTINCT ON (unko_no, employee_id, kind) \
+         unko_no, employee_id, kind, tenko_record_id, reason, changed_by_name, created_at \
+         FROM alc_api.tenko_book_tenko_links \
+         WHERE tenant_id = $1 AND work_date = $2 \
+         ORDER BY unko_no, employee_id, kind, created_at DESC, id DESC";
+
+    /// 点呼の記録 1 件の乗務員と時刻 ($1 tenant_id / $2 id)
+    pub const TENKO_RECORD: &str = "SELECT employee_id, recorded_at FROM alc_api.tenko_records \
+         WHERE tenant_id = $1 AND id = $2";
+
+    /// 手で借りる点呼を 1 行足す ($1 tenant_id / $2 work_date / $3 unko_no / $4 employee_id / $5 kind /
+    /// $6 tenko_record_id / $7 reason / $8 previous_label / $9 changed_by_user_id / $10 changed_by_name)。
+    /// 社員がテナントに無ければ 0 行
+    pub const LINK_INSERT: &str = "INSERT INTO alc_api.tenko_book_tenko_links \
+         (tenant_id, work_date, unko_no, employee_id, kind, tenko_record_id, reason, previous_label, \
+          changed_by_user_id, changed_by_name) \
+         SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10 WHERE EXISTS \
+         (SELECT 1 FROM alc_api.employees WHERE tenant_id = $1 AND id = $4) \
+         RETURNING created_at";
+
+    /// その行の履歴 ($1 tenant_id / $2 work_date / $3 unko_no / $4 employee_id)。新しい順
+    pub const LINK_HISTORY: &str = "SELECT l.kind, l.tenko_record_id, r.recorded_at, l.reason, \
+         l.previous_label, l.changed_by_name, l.created_at \
+         FROM alc_api.tenko_book_tenko_links l \
+         LEFT JOIN alc_api.tenko_records r ON r.tenant_id = l.tenant_id AND r.id = l.tenko_record_id \
+         WHERE l.tenant_id = $1 AND l.work_date = $2 AND l.unko_no = $3 AND l.employee_id = $4 \
+         ORDER BY l.created_at DESC, l.id DESC";
+
     pub const SOURCE_DELETE: &str = "DELETE FROM alc_api.tenko_office_sources \
          WHERE tenant_id = $1 AND source = $2 AND code = $3";
 }
@@ -148,6 +234,12 @@ pub mod sql {
 impl TxOutput for DbBook {}
 impl TxOutput for DbVehicleBook {}
 impl TxOutput for SourcesData {}
+impl TxOutput for TenkoRecordRef {}
+impl TxOutput for TenkoLinkHistory {}
+
+/// 足した行の created_at (transaction の外へ持ち出す印。kit の版によっては DateTime に TxOutput が無い)
+struct Created(DateTime<Utc>);
+impl TxOutput for Created {}
 
 /// [`Store`] の postgres での実装。接続は 1 本 (リクエストごとに worker が張る)
 pub struct PgStore(Mutex<PgClient>);
@@ -237,6 +329,7 @@ async fn read_book(
         records: records
             .iter()
             .map(|r| TenkoRec {
+                id: r.get(17),
                 employee_id: r.get(0),
                 tenko_type: r.get(1),
                 recorded_at: r.get(2),
@@ -312,8 +405,25 @@ impl Store for PgStore {
                             &[(&tenant_id, Type::UUID), (&date, Type::DATE)],
                         )
                         .await?;
+                    let links = tx
+                        .query_typed(sql::LINKS, &[(&tenant_id, Type::UUID), (&date, Type::DATE)])
+                        .await?;
                     Ok(DbVehicleBook {
                         book,
+                        links: links
+                            .iter()
+                            .filter_map(|r| {
+                                Some(TenkoLink {
+                                    unko_no: r.get(0),
+                                    employee_id: r.get(1),
+                                    kind: LinkKind::parse(r.get(2))?,
+                                    tenko_record_id: r.get(3),
+                                    reason: r.get(4),
+                                    changed_by_name: r.get(5),
+                                    created_at: r.get(6),
+                                })
+                            })
+                            .collect(),
                         vehicles: vehicles
                             .iter()
                             .map(|r| DtakoVehicle {
@@ -407,6 +517,111 @@ impl Store for PgStore {
             .map_err(|_| StoreError)
         })
     }
+    fn tenko_record(
+        &self,
+        tenant_id: Uuid,
+        id: Uuid,
+    ) -> BoxFuture<'_, Result<Option<TenkoRecordRef>, StoreError>> {
+        Box::pin(async move {
+            let mut pg = self.0.lock().await;
+            pg.tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move {
+                    let row = tx
+                        .query_typed_opt(
+                            sql::TENKO_RECORD,
+                            &[(&tenant_id, Type::UUID), (&id, Type::UUID)],
+                        )
+                        .await?;
+                    Ok(row.map(|r| TenkoRecordRef {
+                        employee_id: r.get(0),
+                        recorded_at: r.get(1),
+                    }))
+                })
+            })
+            .await
+            .map_err(|_| StoreError)
+        })
+    }
+
+    fn add_tenko_link(
+        &self,
+        tenant_id: Uuid,
+        l: NewTenkoLink,
+    ) -> BoxFuture<'_, Result<Option<DateTime<Utc>>, StoreError>> {
+        Box::pin(async move {
+            let mut pg = self.0.lock().await;
+            pg.tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move {
+                    let kind = match l.kind {
+                        LinkKind::Pre => "pre",
+                        LinkKind::Post => "post",
+                    };
+                    let row = tx
+                        .query_typed_opt(
+                            sql::LINK_INSERT,
+                            &[
+                                (&tenant_id, Type::UUID),
+                                (&l.work_date, Type::DATE),
+                                (&l.unko_no, Type::TEXT),
+                                (&l.employee_id, Type::UUID),
+                                (&kind, Type::TEXT),
+                                (&l.tenko_record_id, Type::UUID),
+                                (&l.reason, Type::TEXT),
+                                (&l.previous_label, Type::TEXT),
+                                (&l.changed_by_user_id, Type::UUID),
+                                (&l.changed_by_name, Type::TEXT),
+                            ],
+                        )
+                        .await?;
+                    Ok(row.map(|r| Created(r.get(0))))
+                })
+            })
+            .await
+            .map(|c| c.map(|Created(t)| t))
+            .map_err(|_| StoreError)
+        })
+    }
+
+    fn tenko_links(
+        &self,
+        tenant_id: Uuid,
+        date: NaiveDate,
+        unko_no: String,
+        employee_id: Uuid,
+    ) -> BoxFuture<'_, Result<Vec<TenkoLinkHistory>, StoreError>> {
+        Box::pin(async move {
+            let mut pg = self.0.lock().await;
+            pg.tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move {
+                    let rows = tx
+                        .query_typed(
+                            sql::LINK_HISTORY,
+                            &[
+                                (&tenant_id, Type::UUID),
+                                (&date, Type::DATE),
+                                (&unko_no, Type::TEXT),
+                                (&employee_id, Type::UUID),
+                            ],
+                        )
+                        .await?;
+                    Ok(rows
+                        .iter()
+                        .map(|r| TenkoLinkHistory {
+                            kind: r.get(0),
+                            tenko_record_id: r.get(1),
+                            recorded_at: r.get(2),
+                            reason: r.get(3),
+                            previous_label: r.get(4),
+                            changed_by_name: r.get(5),
+                            created_at: r.get(6),
+                        })
+                        .collect())
+                })
+            })
+            .await
+            .map_err(|_| StoreError)
+        })
+    }
 }
 
 /// DB に繋がない口 (health) で state を埋めるための [`Store`]。どの読み書きも失敗する
@@ -439,6 +654,32 @@ impl Store for NoStore {
         _: String,
         _: String,
     ) -> BoxFuture<'_, Result<(), StoreError>> {
+        Box::pin(async { Err(StoreError) })
+    }
+
+    fn tenko_record(
+        &self,
+        _: Uuid,
+        _: Uuid,
+    ) -> BoxFuture<'_, Result<Option<TenkoRecordRef>, StoreError>> {
+        Box::pin(async { Err(StoreError) })
+    }
+
+    fn add_tenko_link(
+        &self,
+        _: Uuid,
+        _: NewTenkoLink,
+    ) -> BoxFuture<'_, Result<Option<DateTime<Utc>>, StoreError>> {
+        Box::pin(async { Err(StoreError) })
+    }
+
+    fn tenko_links(
+        &self,
+        _: Uuid,
+        _: NaiveDate,
+        _: String,
+        _: Uuid,
+    ) -> BoxFuture<'_, Result<Vec<TenkoLinkHistory>, StoreError>> {
         Box::pin(async { Err(StoreError) })
     }
 }
