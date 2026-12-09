@@ -3,7 +3,9 @@
 //!
 //! Worker での実装 (binding の `fetch` とタイムアウト) は直下の `src/bindings.rs`。テストは偽物を差す。
 //! 呼ぶ口は 3 本 (応答の形は rust-ichibanboshi の `workers/ichiban/logic` に合わせる。どれも `{"source_table", "data": [...]}`):
-//! - [`vehicle_daily_path`] — 運転日報明細 (`driver_code`・`vehicle_number` (車輌C)・`customer_name`・`origin`・`dest`)。絞り込み無しは 1 日分だけ許される
+//! - [`vehicle_daily_path`] — 運転日報明細 (`driver_code`・`vehicle_number` (車輌C)・`customer_name`・`origin`・`dest`・
+//!   `sale_date` (売上年月日 = 積んだ日)・`delivery_date` (納入年月日 = 卸日、null あり))。絞り込み無しは 1 日分だけ許される。
+//!   その日の分に加えて前の [`CARRIED_DAYS`] 日を 1 日ずつ (同時に) 引き、その日以後に降ろす行を走行中・降しにする
 //! - [`EMPLOYEES_PATH`] — 社員C → 部門C (`employee_code`・`dept_code`)
 //! - [`DEPARTMENTS_PATH`] — 部門C → 部門名 (`department_code`・`department_name`)
 //!
@@ -18,12 +20,15 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::book::{Ichiban, IchibanTrip};
+use crate::book::{Ichiban, IchibanTrip, TripKind};
 
 pub const DEPARTMENTS_PATH: &str = "/api/sales/departments";
 pub const EMPLOYEES_PATH: &str = "/api/leave/employees";
 /// 運転日報明細の 1 回の上限。返った件数がこれと同じなら取りこぼしがありうる (`truncated`)
 pub const VEHICLE_DAILY_LIMIT: usize = 5000;
+
+/// 前の何日に積んだ明細まで見るか (何日もかかる運行の途中の日・降ろした日を出すため)
+pub const CARRIED_DAYS: u64 = 7;
 
 /// 一番星 Worker の応答 (状態コードと本文のバイト列)
 #[derive(Debug, Clone, PartialEq)]
@@ -73,6 +78,44 @@ struct TripRow {
     origin: String,
     #[serde(default)]
     dest: String,
+    /// 売上年月日 (積んだ日、`yyyy-mm-dd`)
+    #[serde(default)]
+    sale_date: Option<String>,
+    /// 納入年月日 (卸日、`yyyy-mm-dd`)
+    #[serde(default)]
+    delivery_date: Option<String>,
+}
+
+/// `yyyy-mm-dd` (頭の 10 文字) を日付に。読めなければ `None`
+fn ymd(s: Option<&str>) -> Option<NaiveDate> {
+    NaiveDate::parse_from_str(s?.get(..10)?, "%Y-%m-%d").ok()
+}
+
+impl TripRow {
+    /// `date` の点呼簿での種類。その日の分の行は積み。前の日の分の行は、その日に降ろせば降し・その日より後に降ろせば走行中、
+    /// それ以外 (その日より前に降ろした・卸日が無い/読めない・積んだ日がその日以後) は `None` (捨てる)
+    fn carried_kind(&self, date: NaiveDate) -> Option<TripKind> {
+        if ymd(self.sale_date.as_deref()).is_some_and(|s| s >= date) {
+            return None;
+        }
+        let delivered = ymd(self.delivery_date.as_deref())?;
+        match delivered.cmp(&date) {
+            std::cmp::Ordering::Less => None,
+            std::cmp::Ordering::Equal => Some(TripKind::Unload),
+            std::cmp::Ordering::Greater => Some(TripKind::Transit),
+        }
+    }
+
+    fn into_trip(self, kind: TripKind) -> IchibanTrip {
+        IchibanTrip {
+            driver_code: self.driver_code,
+            vehicle_code: self.vehicle_number,
+            customer_name: self.customer_name,
+            origin: self.origin,
+            dest: self.dest,
+            kind,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -112,29 +155,39 @@ pub async fn departments(api: Option<&dyn IchibanApi>) -> Option<Vec<(String, St
     )
 }
 
-/// 点呼簿に要る 3 本 (運転日報明細・社員・部門)。3 本とも届いたときだけ `Some`
+/// 点呼簿に要る 3 本 (運転日報明細・社員・部門) と、前の [`CARRIED_DAYS`] 日の運転日報明細 (1 日ずつ、全部同時に引く)。
+/// その日の 3 本が届いたときだけ `Some`。前の日の分は届かなかった日だけ無しで続ける
 pub async fn load(api: Option<&dyn IchibanApi>, date: NaiveDate) -> Option<Ichiban> {
     let api = api?;
     let trips_path = vehicle_daily_path(date);
-    let (trips, employees, depts) = futures_util::future::join3(
-        fetch::<TripRow>(api, &trips_path),
-        fetch::<EmployeeRow>(api, EMPLOYEES_PATH),
-        departments(Some(api)),
+    let carried_paths: Vec<String> = (1..=CARRIED_DAYS)
+        .map(|n| vehicle_daily_path(date - Days::new(n)))
+        .collect();
+    let ((trips, employees, depts), carried) = futures_util::future::join(
+        futures_util::future::join3(
+            fetch::<TripRow>(api, &trips_path),
+            fetch::<EmployeeRow>(api, EMPLOYEES_PATH),
+            departments(Some(api)),
+        ),
+        futures_util::future::join_all(carried_paths.iter().map(|p| fetch::<TripRow>(api, p))),
     )
     .await;
     let (trips, employees, depts) = (trips?, employees?, depts?);
+    let carried: Vec<Vec<TripRow>> = carried.into_iter().flatten().collect();
+    let truncated = std::iter::once(&trips)
+        .chain(&carried)
+        .any(|t| t.len() >= VEHICLE_DAILY_LIMIT);
+    let loaded = trips.into_iter().map(|t| (TripKind::Load, t));
+    let carried = carried
+        .into_iter()
+        .flatten()
+        .filter_map(|t| Some((t.carried_kind(date)?, t)));
     Some(Ichiban {
-        truncated: trips.len() >= VEHICLE_DAILY_LIMIT,
-        trips: trips
-            .into_iter()
-            .filter(|t| !t.driver_code.is_empty())
-            .map(|t| IchibanTrip {
-                driver_code: t.driver_code,
-                vehicle_code: t.vehicle_number,
-                customer_name: t.customer_name,
-                origin: t.origin,
-                dest: t.dest,
-            })
+        truncated,
+        trips: loaded
+            .chain(carried)
+            .filter(|(_, t)| !t.driver_code.is_empty())
+            .map(|(kind, t)| t.into_trip(kind))
             .collect(),
         employee_depts: employees
             .into_iter()
@@ -223,6 +276,7 @@ pub(crate) mod tests {
                     customer_name: "得意先甲".into(),
                     origin: "釧路".into(),
                     dest: "帯広".into(),
+                    kind: TripKind::Load,
                 },
                 IchibanTrip {
                     driver_code: "102".into(),
@@ -230,6 +284,7 @@ pub(crate) mod tests {
                     customer_name: "得意先乙".into(),
                     origin: String::new(),
                     dest: String::new(),
+                    kind: TripKind::Load,
                 },
             ]
         );
@@ -255,6 +310,112 @@ pub(crate) mod tests {
         let mut api = fake();
         api.0[0].1 = ok(json!({ "data": rows }));
         assert!(load(Some(&api), day()).await.unwrap().truncated);
+    }
+
+    /// その日の運転日報明細の path の頭 (偽物は頭で引く)
+    const D09: &str = "/api/sales/vehicle-daily?from=2026-12-09&";
+    const D08: &str = "/api/sales/vehicle-daily?from=2026-12-08&";
+    const D07: &str = "/api/sales/vehicle-daily?from=2026-12-07&";
+    const D06: &str = "/api/sales/vehicle-daily?from=2026-12-06&";
+    const D02: &str = "/api/sales/vehicle-daily?from=2026-12-02&";
+    const D01: &str = "/api/sales/vehicle-daily?from=2026-12-01&";
+
+    /// 7 日に積み 9 日に降ろす明細: 8 日は走行中・9 日は降し。前の 7 日を 1 日ずつ引き、その日より前に降ろした・卸日の無い行は捨てる
+    #[tokio::test]
+    async fn carried_trips_from_previous_days() {
+        let api = FakeIchiban(vec![
+            (
+                D09,
+                ok(json!({ "data": [
+                    { "driver_code": "101", "vehicle_number": "40", "origin": "甲", "dest": "乙", "sale_date": "2026-12-09", "delivery_date": "2026-12-09" },
+                ]})),
+            ),
+            (
+                D08,
+                ok(json!({ "data": [
+                    // 前の日に積み、その日 (9 日) より前に降ろした
+                    { "driver_code": "101", "dest": "早", "sale_date": "2026-12-08", "delivery_date": "2026-12-08" },
+                    // 卸日が無い・読めない
+                    { "driver_code": "101", "dest": "無", "sale_date": "2026-12-08", "delivery_date": null },
+                    { "driver_code": "101", "dest": "壊", "sale_date": "2026-12-08", "delivery_date": "12/10" },
+                    // 運転手C が空
+                    { "driver_code": "", "dest": "空", "sale_date": "2026-12-08", "delivery_date": "2026-12-10" },
+                ]})),
+            ),
+            (
+                D07,
+                ok(json!({ "data": [
+                    { "driver_code": "101", "vehicle_number": "40", "customer_name": "得意先甲", "origin": "札幌", "dest": "福岡",
+                      "sale_date": "2026-12-07", "delivery_date": "2026-12-09" },
+                    // 時刻の付いた卸日も頭の 10 文字で読む
+                    { "driver_code": 102, "dest": "大阪", "sale_date": "2026-12-07", "delivery_date": "2026-12-10 00:00:00" },
+                ]})),
+            ),
+            // 6 日の分は届かない (その日の分は無しで続ける)
+            (D06, Err(IchibanError)),
+            (
+                D02,
+                ok(json!({ "data": [
+                    // 積んだ日がその日以後の行は前の日の分として扱わない
+                    { "driver_code": "101", "dest": "後", "sale_date": "2026-12-09", "delivery_date": "2026-12-09" },
+                    // 積んだ日が無くても卸日で決める
+                    { "driver_code": "103", "dest": "那覇", "delivery_date": "2026-12-09" },
+                ]})),
+            ),
+            // 8 日前 (12/01) は引かない
+            (
+                D01,
+                ok(json!({ "data": [
+                    { "driver_code": "101", "dest": "古", "sale_date": "2026-12-01", "delivery_date": "2026-12-09" },
+                ]})),
+            ),
+            (EMPLOYEES_PATH, ok(json!({ "data": [] }))),
+            (DEPARTMENTS_PATH, ok(departments_body())),
+        ]);
+        let got = load(Some(&api), NaiveDate::from_ymd_opt(2026, 12, 9).unwrap())
+            .await
+            .unwrap();
+        let kinds: Vec<_> = got
+            .trips
+            .iter()
+            .map(|t| (t.driver_code.as_str(), t.dest.as_str(), t.kind))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ("101", "乙", TripKind::Load),
+                ("101", "福岡", TripKind::Unload),
+                ("102", "大阪", TripKind::Transit),
+                ("103", "那覇", TripKind::Unload),
+            ]
+        );
+        assert_eq!(got.trips[1].customer_name, "得意先甲");
+        assert_eq!(got.trips[1].origin, "札幌");
+        assert_eq!(got.trips[1].vehicle_code, "40");
+        assert!(!got.truncated);
+
+        // 同じ明細を 8 日に見ると走行中
+        let got = load(Some(&api), NaiveDate::from_ymd_opt(2026, 12, 8).unwrap())
+            .await
+            .unwrap();
+        assert!(got
+            .trips
+            .iter()
+            .any(|t| t.dest == "福岡" && t.kind == TripKind::Transit));
+    }
+
+    /// 前の日の分が上限ちょうどでも truncated。前の日の分が全部届かなくても、その日の分があれば Some
+    #[tokio::test]
+    async fn carried_full_page_is_truncated() {
+        let rows: Vec<Value> = (0..VEHICLE_DAILY_LIMIT)
+            .map(|_| json!({ "driver_code": "101" }))
+            .collect();
+        let mut api = fake();
+        api.0.insert(0, (D06, ok(json!({ "data": rows }))));
+        let got = load(Some(&api), day()).await.unwrap();
+        assert!(got.truncated);
+        // 卸日の無い前の日の行は捨てる
+        assert_eq!(got.trips.len(), 2);
     }
 
     #[tokio::test]

@@ -2,7 +2,7 @@
 
 点呼簿アプリ (ohishi-exp/nuxt-tenko-book#1) の back の Worker。大石運輸倉庫・北海大運だけが使う。
 下敷きは ohishi-exp/rust-leave-worker (型は ippoan/alc-vein-worker と同じ)。
-口は health・me・点呼簿 (`/book`)・車両の点呼簿 (`/vehicle-book`、1 行 = 車両)・営業所の対応表 (`/office-sources`、migration 231 `tenko_office_sources`)・
+口は health・me・点呼簿 (`/book`)・車両の点呼簿 (`/vehicle-book`、1 行 = 車両。一番星の明細はその日の分 (`kind: load`) に加え前の 7 日を 1 日ずつ同時に引き、その日に降ろす = `unload`・その日より後に降ろす = `transit` を、すでにある行の `trips` に足すだけ)・営業所の対応表 (`/office-sources`、migration 231 `tenko_office_sources`)・
 点呼を手で借りる (`/tenko-links`、migration 234 `tenko_book_tenko_links`。追記だけ・その日の (運行NO, 乗務員, 欄) ごとの最新が `/vehicle-book` に効く)・
 過去の点呼の場所の登録 (`/tenko-locations`・`/tenko-locations/bulk`、migration 235 `tenko_record_locations`。追記だけ・点呼ごとの最新が点呼の `location` に効く)・
 手書き (`/entries`、migration 236 `tenko_book_entries`。追記だけ・(日, row_key, 欄, 鍵) ごとの最新が `/vehicle-book` の `entries` に効く。
@@ -24,7 +24,7 @@ cargo clippy --locked --target wasm32-unknown-unknown --release -- -D warnings
 worker-build --release && npx wrangler@4.144.0 deploy --dry-run
 ```
 **Rust のテストはローカルで走らせない (遅いため禁止。CI に任せる)。** CI は `cargo llvm-cov -p tenko-book` で
-lib の本数 (いま 90) を固定し、`coverage_100.toml` の 100% gate を通す。テストを足したら ci.yml の本数も上げる。
+lib の本数 (いま 95) を固定し、`coverage_100.toml` の 100% gate を通す。テストを足したら ci.yml の本数も上げる。
 実 DB のテストを足すときは `scripts/fetch-migrations.sh` (版は `scripts/ALC_MIGRATIONS_REV`) と postgres の service を CI に戻す。
 
 ## 規範

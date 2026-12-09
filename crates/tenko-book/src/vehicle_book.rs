@@ -13,6 +13,9 @@
 //! - 一番星の運転日報明細は **車輌C ([`ichiban_vehicle_code`]) と運転手C (= driver_cd) の両方**で行に結ぶ。
 //!   同じ車両の同じ乗務員のデジタコの行があれば、そのうち最初の行に付ける。無ければ (車両・乗務員) ごとに 1 行を足す
 //!   (`source: "ichiban"`。出庫・帰庫は無く `operations` は空。まだカードを読み取っていない運行。並びは最後)
+//! - 前の日に積んだ明細 (`kind` が `transit` = 走行中 / `unload` = その日に降ろす) は行を作らず、所属未確定の判定にも使わない。
+//!   同じ車輌C の同じ乗務員の最初の行、居なければその車両の最初の行の `trips` に足す (車両に行が無ければ捨てる)。
+//!   行の `trips` は降し → 積み → 走行中の順で、降し・走行中の同じ着地はまとめる
 //! - 点呼の乗務前・乗務後は、その行の出庫・帰庫がその日の外 (何日もかかる運行の途中の日) か無い (一番星だけの行) なら種別で決める
 //! - 所属未確定: その日に点呼の記録・一番星の明細・デジタコの運行のどれかがある乗務員のうち、どの車両の乗務員にも
 //!   入らなかった人。運行が無い → `no_vehicle`、運行はあるが車両が営業所に載らない (車両の無い運行も) → `vehicle_unmapped`
@@ -38,8 +41,9 @@ use uuid::Uuid;
 
 use crate::book::{
     by_name, dtako_affiliations, dtako_day, ichiban_affiliation, localize, make_row, make_rows,
-    mapping, op_end, op_start, sorted_offices, tenko, to_trip, ByEmployee, DbBook, DtakoOp,
-    Ichiban, IchibanStatus, Row, Slot, TenkoRec, Trip, Unassigned, SOURCE_DTAKO_OFFICE,
+    mapping, op_end, op_start, order_trips, sorted_offices, split_trips, tenko, to_trip,
+    ByEmployee, DbBook, DtakoOp, Ichiban, IchibanStatus, Row, Slot, TenkoRec, Trip, Unassigned,
+    SOURCE_DTAKO_OFFICE,
 };
 use crate::carins::{shown_on, Registrations};
 use crate::entry::{
@@ -344,8 +348,10 @@ pub fn build(date: NaiveDate, db: &DbVehicleBook, ichiban: Option<&Ichiban>) -> 
         }
     }
     // 一番星の明細を車輌C ごと・乗務員ごとに (employees に居ない運転手C は捨てる)
+    // (前の日の明細 = 走行中・降しは、行を作らずにすでにある行へ足す)
+    let (loaded, carried) = split_trips(ichiban);
     let mut vehicle_trips: HashMap<String, BTreeMap<Uuid, Vec<Trip>>> = HashMap::new();
-    for t in ichiban.map(|i| i.trips.as_slice()).unwrap_or_default() {
+    for t in &loaded {
         if let Some(e) = by_driver_cd.get(t.driver_code.trim()) {
             vehicle_trips
                 .entry(ichiban_vehicle_code(&t.vehicle_code))
@@ -384,6 +390,24 @@ pub fn build(date: NaiveDate, db: &DbVehicleBook, ichiban: Option<&Ichiban>) -> 
                     Some(row) => row.2 = t,
                     None => rows.push((driver_id, None, t)),
                 }
+            }
+            // 前の日の明細: 同じ乗務員の最初の行、居なければ車両の最初の行へ。車両に行が無ければ捨てる
+            let code = ichiban_vehicle_code(&v.vehicle_cd);
+            for t in carried
+                .iter()
+                .filter(|t| ichiban_vehicle_code(&t.vehicle_code) == code)
+            {
+                let driver = by_driver_cd.get(t.driver_code.trim()).map(|e| e.id);
+                let at = rows
+                    .iter()
+                    .position(|(d, _, _)| Some(*d) == driver)
+                    .or((!rows.is_empty()).then_some(0));
+                if let Some(at) = at {
+                    rows[at].2.push(to_trip(t));
+                }
+            }
+            for row in &mut rows {
+                order_trips(&mut row.2);
             }
             rows
         })
@@ -476,7 +500,7 @@ pub fn build(date: NaiveDate, db: &DbVehicleBook, ichiban: Option<&Ichiban>) -> 
 
     // 所属未確定: 点呼・デジタコ・一番星のどれかがあって、どの車両にも入らなかった人
     let mut driver_trips: HashMap<Uuid, Vec<Trip>> = HashMap::new();
-    for t in ichiban.map(|i| i.trips.as_slice()).unwrap_or_default() {
+    for t in loaded {
         // employees に居ない driver_code は捨てる
         if let Some(e) = by_driver_cd.get(t.driver_code.trim()) {
             driver_trips.entry(e.id).or_default().push(to_trip(t));
@@ -662,7 +686,7 @@ pub fn apply_entries(offices: &mut [OfficeVehicles], entries: &[BookEntry]) {
 mod tests {
     use super::*;
     use crate::book::{
-        Employee, IchibanTrip, Office, Source, Tenko, TenkoRec, SOURCE_ICHIBAN_DEPT,
+        Employee, IchibanTrip, Office, Source, Tenko, TenkoRec, TripKind, SOURCE_ICHIBAN_DEPT,
     };
     use serde_json::{json, Value};
 
@@ -759,6 +783,7 @@ mod tests {
             customer_name: customer.into(),
             origin: "釧路".into(),
             dest: "帯広".into(),
+            kind: TripKind::Load,
         }
     }
 
@@ -1054,6 +1079,96 @@ mod tests {
         let got: Vec<_> = refs.iter().map(|o| operation(o).unko_no).collect();
         // 出庫 (無ければ出発) の早い順・同じなら運行NO 順・どちらも無いものは最後
         assert_eq!(got, ["U1", "U2", "U4", "U3", "U0", "U5"]);
+    }
+
+    fn carried(driver: &str, vehicle: &str, dest: &str, kind: TripKind) -> IchibanTrip {
+        IchibanTrip {
+            dest: dest.into(),
+            kind,
+            ..trip(driver, vehicle, "")
+        }
+    }
+
+    /// 行の trips を空にした車両の点呼簿 (前の日の明細で trips 以外が変わらないことを見る)
+    fn without_trips(mut book: VehicleBook) -> VehicleBook {
+        for c in book
+            .offices
+            .iter_mut()
+            .flat_map(|o| o.vehicles.iter_mut())
+            .flat_map(|v| v.crews.iter_mut())
+        {
+            c.row.trips.clear();
+        }
+        for u in &mut book.unassigned {
+            u.row.trips.clear();
+        }
+        book
+    }
+
+    /// 前の日に積んだ明細 (走行中・降し) は、同じ車両の同じ乗務員の最初の行、居なければ車両の最初の行へ足すだけ
+    #[test]
+    fn carried_trips_join_existing_vehicle_rows() {
+        let base = build(day(), &db(), Some(&ichiban()));
+        let mut ich = ichiban();
+        ich.trips.extend([
+            // 鈴木 (102) は車 040 の 2 行目と 3 行目: 最初の行 (2 行目) へ。同じ着地の降しはまとめる
+            carried("102", "0040", "大阪", TripKind::Unload),
+            carried("102", "40", "大阪", TripKind::Unload),
+            carried("102", "0040", "福岡", TripKind::Transit),
+            // 田中 (104) は車 040 に乗っていない: 車両の最初の行 (佐藤) へ。田中は所属未確定のまま
+            carried("104", "0040", "福岡", TripKind::Transit),
+            // employees に居ない運転手C も車両の最初の行へ
+            carried("555", "0012", "札幌", TripKind::Unload),
+            // 行の無い車 7・載らない車 0099 の明細は捨てる (運行にも一番星だけの行にもならない)
+            carried("101", "0007", "福岡", TripKind::Transit),
+            carried("105", "0099", "福岡", TripKind::Unload),
+        ]);
+        let book = build(day(), &db(), Some(&ich));
+        let kinds = |row: &Row| -> Vec<(TripKind, String)> {
+            row.trips
+                .iter()
+                .map(|t| (t.kind, format!("{}{}", t.customer_name, t.dest)))
+                .collect()
+        };
+        let a = &book.offices[0].vehicles;
+        assert_eq!(
+            kinds(&a[0].crews[0].row),
+            [
+                (TripKind::Unload, "札幌".into()),
+                (TripKind::Load, "得意先丁帯広".into()),
+            ]
+        );
+        let crews = &a[1].crews;
+        assert_eq!(
+            kinds(&crews[0].row),
+            [
+                (TripKind::Load, "得意先甲帯広".into()),
+                (TripKind::Load, "得意先乙帯広".into()),
+                (TripKind::Transit, "福岡".into()),
+            ]
+        );
+        assert_eq!(
+            kinds(&crews[1].row),
+            [
+                (TripKind::Unload, "大阪".into()),
+                (TripKind::Load, "得意先丙帯広".into()),
+                (TripKind::Transit, "福岡".into()),
+            ]
+        );
+        assert!(crews[2].row.trips.is_empty());
+        assert!(!a[2].operated);
+        // 応答の kind
+        assert_eq!(
+            serde_json::to_value(&crews[1].row).unwrap()["trips"],
+            json!([
+                { "customer_name": "", "origin": "釧路", "dest": "大阪", "kind": "unload" },
+                { "customer_name": "得意先丙", "origin": "釧路", "dest": "帯広", "kind": "load" },
+                { "customer_name": "", "origin": "釧路", "dest": "福岡", "kind": "transit" },
+            ])
+        );
+        // 行・乗務員・所属未確定 (その中の明細も) は変わらない
+        assert_eq!(book.unassigned, base.unassigned);
+        assert_eq!(without_trips(book), without_trips(base));
     }
 
     #[test]

@@ -21,7 +21,7 @@
 use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
 use serde_json::Value;
 
-use crate::book::{Row, Tenko, Trip};
+use crate::book::{Row, Tenko, Trip, TripKind};
 use crate::entry::{EntryValue, RowEntries};
 use crate::vehicle_book::VehicleBook;
 
@@ -180,26 +180,38 @@ fn phase(
     }
 }
 
-/// 運行状況 (「発地→着地」を重ねずに出た順で。発地も着地も空の明細は出さない)
+/// 運行状況 (画面と同じ文言)。積み = 「発地→着地」(発地も着地も空の明細は出さない)、走行中 = 「<着地>向走行中」、
+/// 降し = 「<着地>降し」(着地が空なら「走行中」・「降し」)。同じ文言は重ねない。
+/// 並びは降し → 積み → 走行中で、降しと積みが両方あれば最初の降しと最初の積みを全角空白でつないで 1 行にする
 fn trips(trips: &[Trip]) -> Vec<String> {
-    let mut out: Vec<String> = vec![];
-    for t in trips {
-        if t.origin.is_empty() && t.dest.is_empty() {
-            continue;
+    let or = |s: &str| {
+        if s.is_empty() {
+            EMPTY.to_owned()
+        } else {
+            s.to_owned()
         }
-        let or = |s: &str| {
-            if s.is_empty() {
-                EMPTY.to_owned()
-            } else {
-                s.to_owned()
-            }
+    };
+    let mut unload: Vec<String> = vec![];
+    let mut load: Vec<String> = vec![];
+    let mut transit: Vec<String> = vec![];
+    for t in trips {
+        let (line, out) = match t.kind {
+            TripKind::Load if t.origin.is_empty() && t.dest.is_empty() => continue,
+            TripKind::Load => (format!("{}→{}", or(&t.origin), or(&t.dest)), &mut load),
+            TripKind::Unload => (format!("{}降し", t.dest), &mut unload),
+            // 着地が空なら「走行中」だけ (「向」を付けない)
+            TripKind::Transit if t.dest.is_empty() => ("走行中".to_owned(), &mut transit),
+            TripKind::Transit => (format!("{}向走行中", t.dest), &mut transit),
         };
-        let route = format!("{}→{}", or(&t.origin), or(&t.dest));
-        if !out.contains(&route) {
-            out.push(route);
+        if !out.contains(&line) {
+            out.push(line);
         }
     }
-    out
+    if !unload.is_empty() && !load.is_empty() {
+        let first = load.remove(0);
+        unload[0] = format!("{}\u{3000}{first}", unload[0]);
+    }
+    unload.into_iter().chain(load).chain(transit).collect()
 }
 
 /// 表の 1 行
@@ -623,21 +635,25 @@ mod tests {
                 customer_name: "得意先".into(),
                 origin: "札幌".into(),
                 dest: "苫小牧".into(),
+                kind: TripKind::Load,
             },
             Trip {
                 customer_name: "".into(),
                 origin: "札幌".into(),
                 dest: "苫小牧".into(),
+                kind: TripKind::Load,
             },
             Trip {
                 customer_name: "".into(),
                 origin: "".into(),
                 dest: "".into(),
+                kind: TripKind::Load,
             },
             Trip {
                 customer_name: "".into(),
                 origin: "千歳".into(),
                 dest: "".into(),
+                kind: TripKind::Load,
             },
         ];
         let mut o = office(Some("甲<社>"), vec![vehicle("車 12-34", vec![crew(r)])]);
@@ -673,6 +689,49 @@ mod tests {
         assert_eq!(blank_cells(&html), 0);
     }
 
+    fn t(kind: TripKind, origin: &str, dest: &str) -> Trip {
+        Trip {
+            customer_name: "".into(),
+            origin: origin.into(),
+            dest: dest.into(),
+            kind,
+        }
+    }
+
+    /// 運行状況の 3 種類の文言: 積み「発地→着地」・走行中「<着地>向走行中」・降し「<着地>降し」。
+    /// 降しと積みが両方あれば最初どうしを全角空白で 1 行に。並びは降し → 積み → 走行中
+    #[test]
+    fn trip_lines_by_kind() {
+        use TripKind::{Load, Transit, Unload};
+        assert_eq!(
+            trips(&[t(Transit, "札幌", "福岡"), t(Transit, "", "")]),
+            ["福岡向走行中", "走行中"]
+        );
+        assert_eq!(
+            trips(&[t(Unload, "札幌", "福岡"), t(Unload, "", "")]),
+            ["福岡降し", "降し"]
+        );
+        assert_eq!(
+            trips(&[
+                t(Transit, "", "大阪"),
+                t(Load, "博多", "広島"),
+                t(Unload, "", "福岡"),
+                t(Load, "広島", "岡山"),
+                t(Unload, "", "福岡"),
+                t(Unload, "", "門司"),
+                t(Load, "", ""),
+            ]),
+            [
+                "福岡降し\u{3000}博多→広島",
+                "門司降し",
+                "広島→岡山",
+                "大阪向走行中"
+            ]
+        );
+        // 積みだけなら今どおり
+        assert_eq!(trips(&[t(Load, "", "苫小牧")]), ["—→苫小牧"]);
+    }
+
     #[test]
     fn manual_entries_win_and_borrowed_is_marked() {
         let mut r = row("自動の名前");
@@ -683,6 +742,7 @@ mod tests {
             customer_name: "".into(),
             origin: "a".into(),
             dest: "b".into(),
+            kind: TripKind::Load,
         }];
         let mut c = crew(r);
         c.pre_link = Some(link());
