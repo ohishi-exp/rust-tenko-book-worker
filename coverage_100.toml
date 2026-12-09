@@ -3,14 +3,23 @@
 #   cargo llvm-cov --locked -p tenko-book --text > cov-tenko-book.txt
 #   bash scripts/check_coverage_100.sh --use-cache cov-tenko-book.txt
 #
-# 計測するのは `cargo test -p tenko-book` の全部 (雛形の時点では routes.rs の単体テストだけ。DB は使わない)。
+# 計測するのは `cargo test -p tenko-book` の全部 (単体テストだけ。DB と一番星は偽物を差す)。
 # lib.rs は mod 宣言と re-export だけで実行行が無いので登録しない。
+# pg.rs (SQL を流す薄い写し替えと、health 用の NoStore) は実 DB のテストを持たないので登録しない。
 # worker 本体 (直下の src/、wasm 専用) は native で計測できないので対象外。
 
 # 認可 (AuthUser が在ること)
 [[files]]
 path = "crates/tenko-book/src/auth.rs"
 
-# 口 (health・me と、認可の 401)
+# 口 (health・me・book・office-sources と、認可の 401・書き込みの 403・入力の 400)
 [[files]]
 path = "crates/tenko-book/src/routes.rs"
+
+# 点呼簿の組み立て (純関数。乗務員の集め方・所属の決め方・未確定の理由)
+[[files]]
+path = "crates/tenko-book/src/book.rs"
+
+# 一番星の応答の解釈 (3 本とも届いたときだけ使う・上限件数なら truncated)
+[[files]]
+path = "crates/tenko-book/src/ichiban.rs"
