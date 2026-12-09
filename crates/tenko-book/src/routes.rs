@@ -260,6 +260,7 @@ mod tests {
                     offices: vec![Office {
                         id: OFFICE.parse().unwrap(),
                         name: "本社".into(),
+                        company_name: Some("甲社".into()),
                     }],
                     ..DbBook::default()
                 }),
@@ -267,6 +268,7 @@ mod tests {
                     offices: vec![Office {
                         id: OFFICE.parse().unwrap(),
                         name: "本社".into(),
+                        company_name: Some("甲社".into()),
                     }],
                     dtako_offices: vec![("1".into(), "本社営業所".into())],
                     sources: vec![Source {
@@ -502,6 +504,7 @@ mod tests {
         assert_eq!(body["date"], "2026-12-07");
         assert_eq!(body["ichiban"], json!({ "ok": true, "truncated": false }));
         assert_eq!(body["offices"][0]["office_name"], "本社");
+        assert_eq!(body["offices"][0]["company_name"], "甲社");
         // 一番星の部門 10 は対応表に無い。デジタコの運行も無いので dtako_missing
         assert_eq!(body["unassigned"][0]["reason"], "dtako_missing");
         assert_eq!(body["unassigned"][0]["row"]["name"], "佐藤");
@@ -587,7 +590,7 @@ mod tests {
         assert_eq!(
             body,
             json!({
-                "offices": [{ "id": OFFICE, "name": "本社" }],
+                "offices": [{ "id": OFFICE, "name": "本社", "company_name": "甲社" }],
                 "ichiban_depts": [{ "code": "10", "name": "第一部" }, { "code": "20", "name": "第二部" }],
                 "ichiban_ok": true,
                 "dtako_offices": [{ "code": "1", "name": "本社営業所" }],
