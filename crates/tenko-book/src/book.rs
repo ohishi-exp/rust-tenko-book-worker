@@ -401,48 +401,39 @@ pub(crate) fn op_end(o: &DtakoOp) -> Option<DateTime<Utc>> {
     o.garage_in_at.or(o.return_at)
 }
 
-/// 行 1 つの中身: 出庫・帰庫 (デジタコの壁時計のまま。一番星だけの行は無し)・乗務のまとまりの印・一番星の明細
+/// 行 1 つの中身: 出庫・帰庫 (デジタコの壁時計のまま。一番星だけの行は無し) と一番星の明細
 pub(crate) struct Slot {
     pub garage_out_at: Option<DateTime<Utc>>,
     pub garage_in_at: Option<DateTime<Utc>>,
-    /// 続く行とまとめる印 (車両の点呼簿では車両の営業所)。同じ `Some` が続く出庫・帰庫のある行は 1 つの乗務のまとまり
-    pub group: Option<Uuid>,
     pub trips: Vec<Trip>,
 }
 
 impl Slot {
-    fn timed(&self) -> bool {
-        self.garage_out_at.is_some() || self.garage_in_at.is_some()
-    }
-}
-
-/// 点呼を選ぶための始業・終業 (デジタコの壁時計のまま)。`day` (車両の点呼簿の日) が在れば、その日の外のもの
-/// (何日もかかる運行の、その日より前の出庫・その日より後の帰庫) は使わない (= 種別で決める)
-fn shift(
-    out: Option<DateTime<Utc>>,
-    back: Option<DateTime<Utc>>,
-    day: Option<NaiveDate>,
-) -> (Option<DateTime<Utc>>, Option<DateTime<Utc>>) {
-    match day {
-        None => (out, back),
-        Some(day) => {
-            let (from, to) = dtako_day(day);
-            (out.filter(|t| *t >= from), back.filter(|t| *t < to))
+    /// 点呼を選ぶための始業・終業 (デジタコの壁時計のまま)。`day` (車両の点呼簿の日) が在れば、その日の外のもの
+    /// (何日もかかる運行の、その日より前の出庫・その日より後の帰庫) は使わない (= 種別で決める)
+    fn shift(&self, day: Option<NaiveDate>) -> (Option<DateTime<Utc>>, Option<DateTime<Utc>>) {
+        match day {
+            None => (self.garage_out_at, self.garage_in_at),
+            Some(day) => {
+                let (from, to) = dtako_day(day);
+                (
+                    self.garage_out_at.filter(|t| *t >= from),
+                    self.garage_in_at.filter(|t| *t < to),
+                )
+            }
         }
     }
 }
 
 /// 乗務員 1 人の行 (`slots` の順に作る。並びは呼び手が決める: 出庫の早い順、一番星だけの行は最後)。
-/// 点呼は**乗務のまとまり**ごとに選ぶ: 続く行のうち `group` が同じ出庫・帰庫のある行を 1 つにまとめ (車両の点呼簿では
-/// 車両の営業所が同じ間。営業所が変われば、それぞれの営業所で乗務終了・開始の点呼をするため区切る。それ以外の行は 1 行で 1 つ)、
-/// まとまりの最初の行の出庫と最後の行の帰庫で [`pick`] で選ぶ ([`shift`]。`day` は車両の点呼簿の日)。
-/// - pre はまとまりの最初の行、post は最後の行に出す。まとまりの途中の行の pre・post は空
-/// - 候補は隣のまとまりで区切る: pre は前のまとまりの帰庫より後、post は次のまとまりの出庫より前
-/// - 1 つの点呼は 1 か所だけ: まとまりは後ろから選び (中は post → pre。出庫・帰庫の無い行は最後に)、使った点呼は他の候補から外す。
-///   まとまりの間 (前の帰庫〜次の出庫) の点呼が 1 件なら次の pre (前の post は空)、2 件以上なら
-///   最も早いものが前の post・最も遅いものが次の pre で、残りは others。当たる点呼が無ければ空のまま
-///   (遠隔地の運行が隣から借りない)
-/// - どの pre・post にも使われなかった点呼は、最初の行の others に時刻順で全部 (画面は点呼一覧のモーダルでだけ見せる)
+/// 点呼は**行ごと**に、その行の出庫・帰庫で [`pick`] で選ぶ ([`Slot::shift`]。`day` は車両の点呼簿の日)。
+/// - 候補は隣の行で区切る: pre は前の行の帰庫より後、post は次の行の出庫より前
+/// - 1 つの点呼は 1 か所だけ: 行は後ろから選び (行の中は post → pre。出庫・帰庫の無い行は最後に)、使った点呼は他の行の候補から外す。
+///   運行の間 (前の行の帰庫〜次の行の出庫) の点呼が 1 件なら次の行の pre (前の行の post は空)、2 件以上なら
+///   最も早いものが前の行の post・最も遅いものが次の行の pre で、残りは others。
+///   「始業点呼 → A → B → 終業点呼」なら A の pre と B の post だけが埋まる。その行に当たる点呼が無ければ空のまま
+///   (遠隔地の運行が隣の行から借りない)
+/// - どの行の pre・post にも使われなかった点呼は、最初の行の others に時刻順で全部 (画面は点呼一覧のモーダルでだけ見せる)
 /// - normal: その行に載る点呼 (pre・post・others) のうち区別なしの最新 1 件 (others にも載る)
 ///
 /// 種別が乗務前・乗務後・区別なしのどれでもない記録は載せない
@@ -459,57 +450,32 @@ pub(crate) fn make_rows(
         .collect();
     // 安定な並べ替え (同じ時刻は来た順のまま)
     sorted.sort_by_key(|r| r.recorded_at);
-
-    // 乗務のまとまり: (最初の行, 最後の行)
-    let mut groups: Vec<(usize, usize)> = Vec::new();
-    for (n, s) in slots.iter().enumerate() {
-        match groups.last_mut() {
-            Some((_, last))
-                if s.timed()
-                    && slots[*last].timed()
-                    && s.group.is_some()
-                    && s.group == slots[*last].group =>
-            {
-                *last = n
-            }
-            _ => groups.push((n, n)),
-        }
-    }
-
     let mut used = vec![false; sorted.len()];
     let mut row_of: Vec<Option<usize>> = vec![None; sorted.len()];
     let mut picks: Vec<(Option<usize>, Option<usize>)> = vec![(None, None); slots.len()];
     let utc = |t: Option<DateTime<Utc>>| t.map(dtako_wall_to_utc);
-    // 出庫・帰庫のあるまとまりを後ろから、それから出庫・帰庫の無い行 (出庫の無い運行・一番星だけの行。種別で決める) を前から
-    let timed = |g: &usize| slots[groups[*g].0].timed();
-    let order: Vec<usize> = (0..groups.len())
+    // 出庫・帰庫のある行を後ろから、それから出庫・帰庫の無い行 (出庫の無い運行・一番星だけの行。種別で決める) を前から
+    let timed = |n: &usize| slots[*n].garage_out_at.is_some() || slots[*n].garage_in_at.is_some();
+    let order: Vec<usize> = (0..slots.len())
         .rev()
         .filter(timed)
-        .chain((0..groups.len()).filter(|g| !timed(g)))
+        .chain((0..slots.len()).filter(|n| !timed(n)))
         .collect();
-    for g in order {
-        let (first, last) = groups[g];
-        let (start, end) = shift(slots[first].garage_out_at, slots[last].garage_in_at, day);
-        let after = g
-            .checked_sub(1)
-            .and_then(|p| slots[groups[p].1].garage_in_at);
-        let before = groups
-            .get(g + 1)
-            .and_then(|&(next, _)| slots[next].garage_out_at);
+    for n in order {
+        let (start, end) = slots[n].shift(day);
+        let after = n.checked_sub(1).and_then(|p| slots[p].garage_in_at);
+        let before = slots.get(n + 1).and_then(|s| s.garage_out_at);
         let (pre, post) = pick(
             &sorted,
             &used,
             (utc(start), utc(end)),
             (utc(after), utc(before)),
         );
-        for (i, n) in [(pre, first), (post, last)] {
-            if let Some(i) = i {
-                used[i] = true;
-                row_of[i] = Some(n);
-            }
+        for i in pre.into_iter().chain(post) {
+            used[i] = true;
+            row_of[i] = Some(n);
         }
-        picks[first].0 = pre;
-        picks[last].1 = post;
+        picks[n] = (pre, post);
     }
     // 残り (others) は最初の行に
     let row_of: Vec<usize> = row_of.into_iter().map(|n| n.unwrap_or(0)).collect();
@@ -556,7 +522,6 @@ pub(crate) fn make_row(
     let slot = Slot {
         garage_out_at: ops.iter().filter_map(|o| op_start(o)).min(),
         garage_in_at: ops.iter().filter_map(|o| op_end(o)).max(),
-        group: None,
         trips,
     };
     make_rows(e, recs, day, vec![slot]).remove(0)
