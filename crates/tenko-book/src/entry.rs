@@ -404,11 +404,7 @@ mod tests {
         assert_eq!(check_merge("merge:U2", Some(&text("merge"))), Ok(()));
         assert_eq!(check_merge("merge:U2", None), Ok(()));
         for c in [text("まとめる"), text("Merge"), json!({})] {
-            assert_eq!(
-                check_merge("merge:U2", Some(&c)),
-                Err("invalid_content"),
-                "{c}"
-            );
+            assert_eq!(check_merge("merge:U2", Some(&c)), Err("invalid_content"));
         }
         // ほかの鍵は検めない
         assert_eq!(check_merge("U2", Some(&text("休車"))), Ok(()));
