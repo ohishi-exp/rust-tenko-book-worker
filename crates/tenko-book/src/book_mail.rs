@@ -199,6 +199,8 @@ fn trips(trips: &[Trip]) -> Vec<String> {
             TripKind::Load if t.origin.is_empty() && t.dest.is_empty() => continue,
             TripKind::Load => (format!("{}→{}", or(&t.origin), or(&t.dest)), &mut load),
             TripKind::Unload => (format!("{}降し", t.dest), &mut unload),
+            // 着地が空なら「走行中」だけ (「向」を付けない)
+            TripKind::Transit if t.dest.is_empty() => ("走行中".to_owned(), &mut transit),
             TripKind::Transit => (format!("{}向走行中", t.dest), &mut transit),
         };
         if !out.contains(&line) {
