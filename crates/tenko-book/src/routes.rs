@@ -27,6 +27,9 @@
 //!   `entry::check_row_key` が検める (違えば 400 `invalid_row_key`)。201 で足した行
 //! - `GET /api/tenko-book/entries?date=YYYY-MM-DD&row_key=…&slot=…&entry_key=…` — その欄の手書きの履歴 (新しい順)
 //!
+//! - `GET /api/tenko-book/mail-preview?date=YYYY-MM-DD` — 毎朝のメール ([`crate::morning_mail`]) の確認。送らずに
+//!   `{subject, html}` を返す (`book_mail::compose`。材料と組み立ては `/vehicle-book` と同じ)。admin / manager だけ (それ以外 403)
+//!
 //! 対応表・手で借りる点呼・場所の登録・手書きの書き込みは role が admin か manager のときだけ (それ以外 403)。
 //! 書き込みの `reason` は任意 (省略・空・空白だけなら「（未記入）」で保存する)。
 //! 読みは認可の内側の誰でも。
@@ -50,6 +53,7 @@ use uuid::Uuid;
 
 use crate::auth::require_auth_user;
 use crate::book::{self, is_source, jst_day_range, location_plan, Source};
+use crate::book_mail;
 use crate::entry::{check_content, check_row_key, EntrySlot};
 use crate::ichiban::{self, IchibanApi};
 use crate::pg::{NewEntry, NewLocation, NewTenkoLink, Store};
@@ -102,6 +106,7 @@ fn tenant_router() -> Router<BookState> {
             post(post_locations_bulk),
         )
         .route("/tenko-book/entries", get(get_entries).post(post_entry))
+        .route("/tenko-book/mail-preview", get(get_mail_preview))
         .route_layer(middleware::from_fn(require_auth_user))
         .layer(middleware::from_fn(require_tenant_header))
 }
@@ -198,6 +203,27 @@ async fn get_vehicle_book(
         c.vehicles, c.linked, c.hidden
     ));
     Json(book).into_response()
+}
+
+/// 毎朝のメールの確認 (送らずに件名と HTML を返す。書ける人だけ)。材料と組み立ては `/vehicle-book` と同じ
+async fn get_mail_preview(
+    State(state): State<BookState>,
+    Extension(user): Extension<AuthUser>,
+    query: Result<Query<BookQuery>, QueryRejection>,
+) -> Response {
+    if !can_write(&user) {
+        return error(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let Some(date) = query_date(query) else {
+        return error(StatusCode::BAD_REQUEST, "invalid_date");
+    };
+    let db = match state.store.vehicle_book(user.tenant_id, date).await {
+        Ok(db) => db,
+        Err(_) => return internal(&state, "mail-preview: db"),
+    };
+    let ichiban = load_ichiban(&state, date, "mail-preview: ichiban unavailable").await;
+    let (subject, html) = book_mail::compose(&vehicle_book::build(date, &db, ichiban.as_ref()));
+    Json(json!({ "subject": subject, "html": html })).into_response()
 }
 
 async fn get_sources(
@@ -629,20 +655,22 @@ async fn get_entries(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::book::DtakoOp;
     use crate::book::LocationCandidate;
     use crate::book::{DbBook, Employee, Office, TenkoRec};
     use crate::ichiban::tests::{fake, FakeIchiban};
     use crate::pg::{
-        EntryHistory, LocationHistory, SourcesData, StoreError, TenkoLinkHistory, TenkoRecordRef,
+        EntryHistory, LocationHistory, Recipients, SourcesData, StoreError, TenkoLinkHistory,
+        TenkoRecordRef,
     };
     use crate::vehicle_book::{DbVehicleBook, DtakoVehicle};
     use axum::body::{to_bytes, Body};
     use axum::http::Request;
     use chrono::{DateTime, Utc};
     use futures_util::future::BoxFuture;
+    use std::collections::HashMap;
     use std::sync::Mutex;
     use tower::ServiceExt;
 
@@ -650,10 +678,12 @@ mod tests {
     const USER: &str = "22222222-2222-4222-8222-222222222222";
     const OFFICE: &str = "33333333-3333-4333-8333-333333333333";
 
-    /// 偽物の DB。結果を差し、呼ばれた引数を記録する
-    struct FakeStore {
+    /// 偽物の DB。結果を差し、呼ばれた引数を記録する (毎朝のメールのテストも使う)
+    pub(crate) struct FakeStore {
         book: Result<DbBook, StoreError>,
         vehicle_book: Result<DbVehicleBook, StoreError>,
+        /// vehicle_book を失敗させるテナント
+        pub(crate) vehicle_book_fails: Vec<Uuid>,
         sources: Result<SourcesData, StoreError>,
         put: Result<bool, StoreError>,
         delete: Result<(), StoreError>,
@@ -666,11 +696,14 @@ mod tests {
         locations: Result<Vec<LocationHistory>, StoreError>,
         add_entry: Result<DateTime<Utc>, StoreError>,
         entries: Result<Vec<EntryHistory>, StoreError>,
-        calls: Mutex<Vec<String>>,
+        pub(crate) mail_tenants: Result<Vec<Uuid>, StoreError>,
+        /// テナントごとの宛先 (無いテナントはグループ無し)
+        pub(crate) recipients: HashMap<Uuid, Result<Recipients, StoreError>>,
+        pub(crate) calls: Mutex<Vec<String>>,
     }
 
     impl FakeStore {
-        fn ok() -> Self {
+        pub(crate) fn ok() -> Self {
             let book = DbBook {
                 records: vec![TenkoRec {
                     id: Uuid::from_u128(700),
@@ -741,6 +774,7 @@ mod tests {
             Self {
                 book: Ok(book),
                 vehicle_book: Ok(vehicle_book),
+                vehicle_book_fails: vec![],
                 sources: Ok(SourcesData {
                     offices: vec![Office {
                         id: OFFICE.parse().unwrap(),
@@ -799,6 +833,8 @@ mod tests {
                     changed_by_name: "管理者甲".into(),
                     created_at: "2026-12-09T01:02:03Z".parse().unwrap(),
                 }]),
+                mail_tenants: Ok(vec![]),
+                recipients: HashMap::new(),
                 calls: Mutex::new(vec![]),
             }
         }
@@ -807,6 +843,7 @@ mod tests {
             Self {
                 book: Err(StoreError),
                 vehicle_book: Err(StoreError),
+                vehicle_book_fails: vec![],
                 sources: Err(StoreError),
                 put: Err(StoreError),
                 delete: Err(StoreError),
@@ -819,6 +856,8 @@ mod tests {
                 locations: Err(StoreError),
                 add_entry: Err(StoreError),
                 entries: Err(StoreError),
+                mail_tenants: Err(StoreError),
+                recipients: HashMap::new(),
                 calls: Mutex::new(vec![]),
             }
         }
@@ -841,7 +880,11 @@ mod tests {
             d: NaiveDate,
         ) -> BoxFuture<'_, Result<DbVehicleBook, StoreError>> {
             self.call(format!("vehicle_book {t} {d}"));
-            let r = self.vehicle_book.clone();
+            let r = if self.vehicle_book_fails.contains(&t) {
+                Err(StoreError)
+            } else {
+                self.vehicle_book.clone()
+            };
             Box::pin(async move { r })
         }
 
@@ -975,6 +1018,22 @@ mod tests {
                 slot.as_str()
             ));
             let r = self.entries.clone();
+            Box::pin(async move { r })
+        }
+
+        fn mail_tenants(&self) -> BoxFuture<'_, Result<Vec<Uuid>, StoreError>> {
+            self.call("mail_tenants".into());
+            let r = self.mail_tenants.clone();
+            Box::pin(async move { r })
+        }
+
+        fn mail_recipients(&self, t: Uuid) -> BoxFuture<'_, Result<Recipients, StoreError>> {
+            self.call(format!("mail_recipients {t}"));
+            let r = self
+                .recipients
+                .get(&t)
+                .cloned()
+                .unwrap_or(Ok(Recipients::default()));
             Box::pin(async move { r })
         }
     }
@@ -2347,5 +2406,71 @@ mod tests {
         assert_eq!(crew["entries"]["mid"], json!([]));
         // 自動の点呼はそのまま
         assert_eq!(crew["pre"]["id"], json!(Uuid::from_u128(700)));
+    }
+
+    #[tokio::test]
+    async fn mail_preview_returns_subject_and_html_for_writers() {
+        for role in ["admin", "manager"] {
+            let h = ok_harness();
+            let (status, body) = h
+                .call(
+                    "GET",
+                    "/api/tenko-book/mail-preview?date=2026-12-07",
+                    &headers_as(role),
+                    None,
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                body["subject"],
+                "【点呼簿】2026 年 12 月 7 日 ( 月 ) の点呼簿"
+            );
+            let html = body["html"].as_str().unwrap();
+            assert!(html.contains(">甲社 本社</h2>"));
+            assert!(html.contains(">佐藤</td>"));
+            assert!(html.contains("?date=2026-12-07"));
+            assert_eq!(h.calls(), [format!("vehicle_book {TENANT} 2026-12-07")]);
+            assert!(h.logs().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn mail_preview_rejects() {
+        let h = ok_harness();
+        let path = "/api/tenko-book/mail-preview?date=2026-12-07";
+        let got = h.call("GET", path, &user_headers(), None).await;
+        assert_eq!(
+            got,
+            (StatusCode::FORBIDDEN, json!({ "error": "forbidden" }))
+        );
+        let got = h
+            .call(
+                "GET",
+                "/api/tenko-book/mail-preview?date=2026-13-01",
+                &headers_as("admin"),
+                None,
+            )
+            .await;
+        assert_eq!(
+            got,
+            (StatusCode::BAD_REQUEST, json!({ "error": "invalid_date" }))
+        );
+        assert!(h.calls().is_empty());
+        // DB の失敗は 500 (固定の語)
+        let h = harness(FakeStore::failing(), None);
+        let got = h.call("GET", path, &headers_as("admin"), None).await;
+        assert_eq!(
+            got,
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "error": "internal_error" })
+            )
+        );
+        assert_eq!(h.logs(), ["mail-preview: db"]);
+        // 一番星に届かなくても 200
+        let h = harness(FakeStore::ok(), Some(FakeIchiban(vec![])));
+        let (status, _) = h.call("GET", path, &headers_as("admin"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(h.logs(), ["mail-preview: ichiban unavailable"]);
     }
 }

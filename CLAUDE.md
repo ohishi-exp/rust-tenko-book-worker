@@ -6,9 +6,13 @@
 点呼を手で借りる (`/tenko-links`、migration 234 `tenko_book_tenko_links`。追記だけ・その日の (運行NO, 乗務員, 欄) ごとの最新が `/vehicle-book` に効く)・
 過去の点呼の場所の登録 (`/tenko-locations`・`/tenko-locations/bulk`、migration 235 `tenko_record_locations`。追記だけ・点呼ごとの最新が点呼の `location` に効く)・
 手書き (`/entries`、migration 236 `tenko_book_entries`。追記だけ・(日, row_key, 欄, 鍵) ごとの最新が `/vehicle-book` の `entries` に効く。
-営業所の本日の伝達事項 `notice:<office_id>` と手で足した車両の行 `added-row:`/`added:<office_id>:<uuid>` も同じ表で、営業所の `notice`・`added_rows` に効く)。
-直下 = Worker (wasm 専用、`src/lib.rs`・`src/db.rs`・一番星の binding `src/bindings.rs`)、`crates/tenko-book/` = 口 (`routes.rs`)・
-認可 (`auth.rs`)・点呼簿の組み立て (`book.rs`・`vehicle_book.rs`、純関数)・手書きの検査と組み立て (`entry.rs`、純関数)・電子車検証の登録年月日の照合 (`carins.rs`、純関数。登録日より前の日は車両を出さない)・一番星の応答の解釈 (`ichiban.rs`)・SQL (`pg.rs`)。
+営業所の本日の伝達事項 `notice:<office_id>` と手で足した車両の行 `added-row:`/`added:<office_id>:<uuid>` も同じ表で、営業所の `notice`・`added_rows` に効く)・
+毎朝のメールの確認 (`/mail-preview`、送らずに `{subject, html}`。admin / manager だけ)。
+定時実行は毎朝 7 時 (日本時間) の点呼簿のメール (cron `0 22 * * *`、**本番だけ**。昨日の `/vehicle-book` を HTML の表にして
+notify のグループ「点呼簿」へ 1 人 1 通。送る会社は `list_tenko_book_mail_tenants()` (migration 237)。送信は `send_email` の binding `BOOK_EMAIL`・差出人 var `NOTIFY_EMAIL_FROM`)。
+直下 = Worker (wasm 専用、`src/lib.rs`・`src/db.rs`・一番星の binding `src/bindings.rs`・メールの送り手 `src/mail.rs`)、`crates/tenko-book/` = 口 (`routes.rs`)・
+認可 (`auth.rs`)・点呼簿の組み立て (`book.rs`・`vehicle_book.rs`、純関数)・手書きの検査と組み立て (`entry.rs`、純関数)・電子車検証の登録年月日の照合 (`carins.rs`、純関数。登録日より前の日は車両を出さない)・一番星の応答の解釈 (`ichiban.rs`)・SQL (`pg.rs`)・
+毎朝のメールの件名と HTML (`book_mail.rs`、純関数)・毎朝のメールの流れ (`morning_mail.rs`、DB と送り手は trait)。
 
 ## コマンド
 ```bash
@@ -18,7 +22,7 @@ cargo clippy --locked --target wasm32-unknown-unknown --release -- -D warnings
 worker-build --release && npx wrangler@4.144.0 deploy --dry-run
 ```
 **Rust のテストはローカルで走らせない (遅いため禁止。CI に任せる)。** CI は `cargo llvm-cov -p tenko-book` で
-lib の本数 (いま 71) を固定し、`coverage_100.toml` の 100% gate を通す。テストを足したら ci.yml の本数も上げる。
+lib の本数 (いま 85) を固定し、`coverage_100.toml` の 100% gate を通す。テストを足したら ci.yml の本数も上げる。
 実 DB のテストを足すときは `scripts/fetch-migrations.sh` (版は `scripts/ALC_MIGRATIONS_REV`) と postgres の service を CI に戻す。
 
 ## 規範
@@ -33,12 +37,14 @@ lib の本数 (いま 71) を固定し、`coverage_100.toml` の 100% gate を�
 - 公開範囲を弱めない: 本番・staging とも Service Binding (auth-worker) だけ。どの env も `workers_dev`/`preview_urls` = false、
   route 無し。`scripts/check-exposure.sh` が CI で検査し、`check-exposure-test.sh` が陰性対照。
   `wrangler.toml` の表の順を変えない (陰性対照が `[build]`・`[env.staging.observability]`・`[env.staging.version_metadata]` の
-  直前に行を挿す作り。新しい表は placement より後)。binding は env に継承されないので named env には個別に再宣言する。
+  直前に行を挿す作り。vars は既に在る表の中に行を足す。新しい表は placement より後)。binding は env に継承されないので named env には個別に再宣言する。
 - DB の経路 (`src/db.rs`、上から見て最初にあるもの): staging は DO の binding `STAGING_DB` (別 Worker
   `alc-staging-db-staging` の PGlite。env.staging に 1 件だけ) → 本番 Hyperdrive `TENKO_BOOK_HYPERDRIVE` (トップレベルだけ。
   設定は他の worker と共有) → ローカル `DATABASE_URL` (`wrangler dev --env local`)。binding が在るのに繋がらなければ 500 で次の段へ落とさない。
 - DB は `PgClient::tenant_tx` + `query_typed` 系だけ (名前付き prepared statement 禁止)。WHERE に tenant_id も明示する。
-- 応答・ログには固定の語だけ (識別子・入力値・生のエラー文を出さない)。
+- 応答・ログには固定の語だけ (識別子・入力値・生のエラー文を出さない)。メールのログも固定の語と件数だけ (宛先・氏名・tenant_id を出さない)。
+- 定時実行 (`[triggers]`) は本番だけ。triggers は env に継承されるので staging・local は `crons = []` (check-exposure が検査)。
+  `send_email` の binding に宛先 (`destination_address`) を書かない (宛先は notify のグループで決める)。
 - kit (`alc-core-wasm`・`alc-worker-db`) の rev は直下 `Cargo.toml` の 1 か所で、2 つとも同じ rev。
 - public repo: ホスト名・tenant UUID・個人情報を書かない。デプロイは PR = dry-run、main = staging、`v*` タグ = 本番
   (Tag Release を手動。手で `v*` を push しない)。

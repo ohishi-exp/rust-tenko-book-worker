@@ -45,10 +45,11 @@ mutate "staging 以外の env で preview_urls = true" \
   's += "\n[env.preview]\nname = \"tenko-book-preview\"\npreview_urls = true\n"'
 mutate "staging 以外の env がトップレベルの true を継承" \
   's = re.sub(r"^workers_dev = false$", "workers_dev = true", s, count=1, flags=re.M) + "\n[env.other]\nname = \"x\"\n"'
+# vars の表は既に在る (差出人) ので、その表の中に行を足す (表を 2 つにすると TOML が読めずに落ち、検査の意味が無くなる)
 mutate "トップレベルの vars に ALLOW_INSECURE_DB" \
-  's = s.replace("[build]", "[vars]\nALLOW_INSECURE_DB = \"1\"\n\n[build]", 1)'
+  's = s.replace("\n[vars]\n", "\n[vars]\nALLOW_INSECURE_DB = \"1\"\n", 1)'
 mutate "staging の vars に ALLOW_INSECURE_DB" \
-  's = s.replace("[env.staging.version_metadata]", "[env.staging.vars]\nALLOW_INSECURE_DB = \"1\"\n\n[env.staging.version_metadata]", 1)'
+  's = s.replace("[env.staging.vars]\n", "[env.staging.vars]\nALLOW_INSECURE_DB = \"1\"\n", 1)'
 mutate "トップレベルの workers_dev を true に" \
   's = re.sub(r"^workers_dev = false$", "workers_dev = true", s, count=1, flags=re.M)'
 mutate "トップレベルの preview_urls を消す" \
@@ -87,5 +88,15 @@ mutate "staging に hyperdrive (本番の DB へ届く binding) を足す" \
   's = s.replace("[env.staging.observability]", "[[env.staging.hyperdrive]]\nbinding = \"TENKO_BOOK_HYPERDRIVE\"\nid = \"x\"\n\n[env.staging.observability]", 1)'
 mutate "staging の services が本番の auth-worker を指す" \
   's = s.replace("[env.staging.observability]", "[[env.staging.services]]\nbinding = \"AUTH_WORKER\"\nservice = \"auth-worker\"\n\n[env.staging.observability]", 1)'
+mutate "staging の triggers を消す (本番の定時実行を継承する)" \
+  's = s.replace("[env.staging.triggers]\ncrons = []\n", "", 1)'
+mutate "local の triggers を消す (本番の定時実行を継承する)" \
+  's = s.replace("[env.local.triggers]\ncrons = []\n", "", 1)'
+mutate "staging の triggers で毎朝のメールを動かす" \
+  's = s.replace("[env.staging.triggers]\ncrons = []", "[env.staging.triggers]\ncrons = [\"0 22 * * *\"]", 1)'
+mutate "本番の send_email に宛先を書く" \
+  's = s.replace("[[send_email]]\nname = \"BOOK_EMAIL\"\n", "[[send_email]]\nname = \"BOOK_EMAIL\"\ndestination_address = \"x@example.com\"\n", 1)'
+mutate "staging の send_email に宛先を書く" \
+  's = s.replace("[[env.staging.send_email]]\nname = \"BOOK_EMAIL\"\n", "[[env.staging.send_email]]\nname = \"BOOK_EMAIL\"\nallowed_destination_addresses = [\"x@example.com\"]\n", 1)'
 
 exit "$fail"
