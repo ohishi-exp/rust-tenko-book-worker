@@ -15,7 +15,9 @@ use futures_util::lock::Mutex;
 use tokio_postgres::types::Type;
 use uuid::Uuid;
 
-use crate::book::{jst_day_range, DbBook, DtakoOp, Employee, Office, Source, TenkoRec};
+use crate::book::{
+    jst_day_range, office_order, DbBook, DtakoOp, Employee, Office, Source, TenkoRec,
+};
 
 /// DB の失敗。中身は持たない (応答・ログに生のエラー文を出さない)
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -24,7 +26,7 @@ pub struct StoreError;
 /// 対応表の登録画面の材料 (一番星の部門は別に一番星から読む)
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SourcesData {
-    /// name 順
+    /// `book::office_order` の順
     pub offices: Vec<Office>,
     /// dtako_offices の (office_cd, office_name)。office_cd 順
     pub dtako_offices: Vec<(String, String)>,
@@ -76,8 +78,16 @@ pub mod sql {
     pub const EMPLOYEES: &str = "SELECT id, name, driver_cd, deleted_at IS NULL \
          FROM alc_api.employees WHERE tenant_id = $1 ORDER BY (deleted_at IS NULL) DESC, id";
 
-    pub const OFFICES: &str =
-        "SELECT id, name FROM alc_api.tenko_offices WHERE tenant_id = $1 ORDER BY name, id";
+    /// 営業所と会社名 (migration 214 の意味: 事業者の名前 → 営業所の company_name (空白だけは無いもの扱い) →
+    /// テナントの既定の事業者 (is_self) の名前。company_id が NULL の営業所は自社とみなす。どれも無ければ NULL)。
+    /// 並びは `book::office_order` と同じ (会社名 (NULL は最後)・営業所名・id)。読んだ後も Rust で並べ直す
+    pub const OFFICES: &str = "SELECT o.id, o.name, \
+         COALESCE(c.name, NULLIF(btrim(o.company_name), ''), s.name) AS company_name \
+         FROM alc_api.tenko_offices o \
+         LEFT JOIN alc_api.tenko_companies c ON c.tenant_id = o.tenant_id AND c.id = o.company_id \
+         LEFT JOIN alc_api.tenko_companies s ON s.tenant_id = o.tenant_id AND s.is_self \
+         WHERE o.tenant_id = $1 \
+         ORDER BY COALESCE(c.name, NULLIF(btrim(o.company_name), ''), s.name) NULLS LAST, o.name, o.id";
 
     pub const SOURCES: &str = "SELECT source, code, office_id FROM alc_api.tenko_office_sources \
          WHERE tenant_id = $1 ORDER BY source, code";
@@ -109,12 +119,16 @@ impl PgStore {
 }
 
 fn offices(rows: &[tokio_postgres::Row]) -> Vec<Office> {
-    rows.iter()
+    let mut v: Vec<Office> = rows
+        .iter()
         .map(|r| Office {
             id: r.get(0),
             name: r.get(1),
+            company_name: r.get(2),
         })
-        .collect()
+        .collect();
+    v.sort_by(office_order);
+    v
 }
 
 fn sources(rows: &[tokio_postgres::Row]) -> Vec<Source> {

@@ -9,6 +9,7 @@
 //!   **両方そろって・両方とも対応表にあって・同じ営業所**のときだけその営業所の行にする。それ以外はすべて所属未確定
 //!   (理由は [`Reason`]。複数当たるなら mismatch → ichiban_missing → dtako_missing → unmapped の順で先のもの)
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
@@ -69,11 +70,23 @@ pub struct Employee {
     pub active: bool,
 }
 
-/// 点呼の営業所 (tenko_offices)
+/// 点呼の営業所 (tenko_offices)。`company_name` は事業者 (tenko_companies) の名前 → 営業所の company_name
+/// (空白だけは無いもの扱い) → テナントの既定の事業者 (is_self) の名前の順で、どれも無ければ `None` (SQL で決める)
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Office {
     pub id: Uuid,
     pub name: String,
+    pub company_name: Option<String>,
+}
+
+/// 営業所の並び: 会社名 (無いものは最後)・営業所名・id の順
+pub fn office_order(a: &Office, b: &Office) -> Ordering {
+    (a.company_name.is_none(), &a.company_name, &a.name, a.id).cmp(&(
+        b.company_name.is_none(),
+        &b.company_name,
+        &b.name,
+        b.id,
+    ))
 }
 
 /// 対応表の 1 行 (tenko_office_sources)
@@ -90,7 +103,7 @@ pub struct DbBook {
     pub records: Vec<TenkoRec>,
     pub operations: Vec<DtakoOp>,
     pub employees: Vec<Employee>,
-    /// name 順
+    /// 並びは問わない (`build` が [`office_order`] で並べる)
     pub offices: Vec<Office>,
     pub sources: Vec<Source>,
 }
@@ -173,6 +186,7 @@ pub enum Reason {
 pub struct OfficeBook {
     pub office_id: Uuid,
     pub office_name: String,
+    pub company_name: Option<String>,
     pub rows: Vec<Row>,
 }
 
@@ -352,15 +366,17 @@ pub fn build(date: NaiveDate, db: &DbBook, ichiban: Option<&Ichiban>) -> Book {
     }
 
     let by_name = |a: &Row, b: &Row| a.name.cmp(&b.name).then(a.employee_id.cmp(&b.employee_id));
-    let offices = db
-        .offices
-        .iter()
+    let mut sorted: Vec<&Office> = db.offices.iter().collect();
+    sorted.sort_by(|a, b| office_order(a, b));
+    let offices = sorted
+        .into_iter()
         .map(|o| {
             let mut rows = by_office.remove(&o.id).unwrap_or_default();
             rows.sort_by(by_name);
             OfficeBook {
                 office_id: o.id,
                 office_name: o.name.clone(),
+                company_name: o.company_name.clone(),
                 rows,
             }
         })
@@ -517,14 +533,17 @@ mod tests {
                 Office {
                     id: id(900),
                     name: "A".into(),
+                    company_name: None,
                 },
                 Office {
                     id: id(901),
                     name: "B".into(),
+                    company_name: None,
                 },
                 Office {
                     id: id(902),
                     name: "C".into(),
+                    company_name: None,
                 },
             ],
             sources: vec![
@@ -583,7 +602,7 @@ mod tests {
         assert_eq!(v["date"], "2026-12-07");
         assert_eq!(v["ichiban"], json!({ "ok": true, "truncated": false }));
 
-        // 営業所は name 順。行の無い C も空の rows で
+        // 営業所は (会社名・) name 順。行の無い C も空の rows で
         let names: Vec<_> = book
             .offices
             .iter()
@@ -667,6 +686,62 @@ mod tests {
         assert_eq!(book.unassigned[0].row.employee_id, id(8));
         // 伊藤は区別なしの点呼だけ
         assert!(book.unassigned[1].row.normal.is_some());
+    }
+
+    #[test]
+    fn offices_are_ordered_by_company_then_name() {
+        let office = |n: u128, name: &str, company: Option<&str>| Office {
+            id: id(n),
+            name: name.into(),
+            company_name: company.map(Into::into),
+        };
+        // 同じ名前の営業所が会社違いで並ぶ。会社の無いものは最後、同じ会社・同じ名前なら id 順
+        let db = DbBook {
+            offices: vec![
+                office(905, "本社営業所", None),
+                office(904, "本社営業所", Some("乙社")),
+                office(903, "支店", Some("甲社")),
+                office(902, "本社営業所", Some("甲社")),
+                office(901, "出張所", None),
+                office(900, "本社営業所", Some("甲社")),
+            ],
+            employees: vec![emp(1, "佐藤", None, true)],
+            records: vec![rec(1, "pre_operation", "2026-12-06T21:00:00Z", None)],
+            ..DbBook::default()
+        };
+        let book = build(day(), &db, None);
+        let got: Vec<_> = book
+            .offices
+            .iter()
+            .map(|o| {
+                (
+                    o.office_id,
+                    o.company_name.as_deref(),
+                    o.office_name.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (id(904), Some("乙社"), "本社営業所"),
+                (id(903), Some("甲社"), "支店"),
+                (id(900), Some("甲社"), "本社営業所"),
+                (id(902), Some("甲社"), "本社営業所"),
+                (id(901), None, "出張所"),
+                (id(905), None, "本社営業所"),
+            ]
+        );
+        // 応答の形: 会社名は string か null
+        let v = serde_json::to_value(&book).unwrap();
+        assert_eq!(v["offices"][0]["company_name"], "乙社");
+        assert_eq!(v["offices"][5]["company_name"], Value::Null);
+        assert!(v["offices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|o| o["rows"] == json!([])));
+        assert_eq!(book.unassigned.len(), 1);
     }
 
     #[test]
