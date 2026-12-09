@@ -1,8 +1,9 @@
 //! 口。すべて `/api/tenko-book/…` (auth-worker の `/alc-proxy` が `/api/…` のまま Service Binding で転送する)。
 //!
 //! - `GET /api/tenko-book/health` — **認可の外** (`{"ok":true}`)。worker は DB に繋がずに返す
-//! - `GET /api/tenko-book/me` — 認可の内側 (tenant ヘッダー + AuthUser)。tenant_id と email を返す
-//!   (front の雛形の疎通確認用)
+//! - `GET /api/tenko-book/me` — 認可の内側 (tenant ヘッダー + AuthUser) だが**運行管理者でなくても呼べる** (画面が開けない理由を出すため)。
+//!   `{tenant_id, email, allowed, employee}`。`allowed` = 運行管理者か ([`crate::auth::is_manager`])、`employee` = 結び付いた社員
+//!   `{name, role}` (無ければ null)
 //! - `GET /api/tenko-book/book?date=YYYY-MM-DD` — その日 (JST) の点呼簿 (点呼の営業所ごとの表と所属未確定。`book::build`)。
 //!   一番星に届かなければ `ichiban.ok = false` で、点呼とデジタコだけで組み立てる (500 にしない)
 //! - `GET /api/tenko-book/vehicle-book?date=YYYY-MM-DD` — その日 (JST) の車両の点呼簿 (1 行 = 車両。営業所ごとの全車両と所属未確定。
@@ -29,15 +30,15 @@
 //! - `GET /api/tenko-book/entries?date=YYYY-MM-DD&row_key=…&slot=…&entry_key=…` — その欄の手書きの履歴 (新しい順)
 //!
 //! - `GET /api/tenko-book/mail-preview?date=YYYY-MM-DD` — 毎朝のメール ([`crate::morning_mail`]) の確認。送らずに
-//!   `{subject, html}` を返す (`book_mail::compose`。材料と組み立ては `/vehicle-book` と同じ)。admin / manager だけ (それ以外 403)
+//!   `{subject, html}` を返す (`book_mail::compose`。材料と組み立ては `/vehicle-book` と同じ)
 //! - `POST /api/tenko-book/mail-send?date=YYYY-MM-DD` — その日の点呼簿のメールを**ログインした人の会社だけ**へ今すぐ送る。
-//!   中身・宛先・送り方は毎朝のメールと同じ (`morning_mail::recipients` → `morning_mail::send_book`)。admin / manager だけ (それ以外 403)。
+//!   中身・宛先・送り方は毎朝のメールと同じ (`morning_mail::recipients` → `morning_mail::send_book`)。
 //!   送り手が無い環境は 503 `mail_unavailable`、宛先 0 人 (グループ無しを含む) は送らずに 409 `no_recipients`。
 //!   200 `{sent, failed}` (宛先ごとの成否の数。メールアドレスは返さない)。連打の防止は画面に任せる
 //!
-//! 対応表・手で借りる点呼・場所の登録・手書きの書き込みは role が admin か manager のときだけ (それ以外 403)。
+//! `/me` 以外の口 (読みも書きも) は運行管理者だけ ([`require_manager`] の 1 か所。それ以外 403 `{"error":"not_manager"}`)。
+//! 運行管理者 = ログインの役割が admin / manager、または LINE WORKS で結び付いた社員の role に manager / admin を含む。
 //! 書き込みの `reason` は任意 (省略・空・空白だけなら「（未記入）」で保存する)。
-//! 読みは認可の内側の誰でも。
 //! 応答とログには固定の語だけを出す (識別子・入力値・生のエラー文を出さない)。
 //!
 //! 新しい口は認可の内側 (`tenant_router`) に足す。
@@ -46,8 +47,9 @@ use std::sync::Arc;
 
 use alc_core_wasm::{require_tenant_header, AuthUser};
 use axum::extract::rejection::{JsonRejection, QueryRejection};
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::StatusCode;
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{middleware, Extension, Json, Router};
@@ -56,7 +58,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::auth::require_auth_user;
+use crate::auth::{is_login_manager, is_manager, require_auth_user};
 use crate::book::{self, is_source, jst_day_range, location_plan, Source};
 use crate::book_mail;
 use crate::entry::{check_content, check_merge, check_row_key, EntrySlot};
@@ -89,14 +91,14 @@ pub struct BookState {
 pub fn app(state: BookState) -> Router {
     Router::new()
         .route(HEALTH_PATH, get(health))
-        .nest("/api", tenant_router())
+        .nest("/api", tenant_router(state.clone()))
         .with_state(state)
 }
 
-/// 認可の内側。tenant の layer は nest の中の route に掛かる (当たらない path は layer を通らずに 404。データは返さない)
-fn tenant_router() -> Router<BookState> {
-    Router::new()
-        .route("/tenko-book/me", get(me))
+/// 認可の内側。tenant の layer は nest の中の route に掛かる (当たらない path は layer を通らずに 404。データは返さない)。
+/// `/me` 以外は運行管理者だけ ([`require_manager`]。tenant ヘッダー → AuthUser → 運行管理者の順に確かめる)
+fn tenant_router(state: BookState) -> Router<BookState> {
+    let managers_only = Router::new()
         .route("/tenko-book/book", get(get_book))
         .route("/tenko-book/vehicle-book", get(get_vehicle_book))
         .route("/tenko-book/office-sources", get(get_sources))
@@ -116,6 +118,10 @@ fn tenant_router() -> Router<BookState> {
         .route("/tenko-book/entries", get(get_entries).post(post_entry))
         .route("/tenko-book/mail-preview", get(get_mail_preview))
         .route("/tenko-book/mail-send", post(post_mail_send))
+        .route_layer(middleware::from_fn_with_state(state, require_manager));
+    Router::new()
+        .route("/tenko-book/me", get(me))
+        .merge(managers_only)
         .route_layer(middleware::from_fn(require_auth_user))
         .layer(middleware::from_fn(require_tenant_header))
 }
@@ -129,9 +135,26 @@ fn internal(state: &BookState, what: &str) -> Response {
     error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
 }
 
-/// 対応表・手で借りる点呼・場所の登録・手書きを書ける人 (role が admin か manager)
-fn can_write(user: &AuthUser) -> bool {
-    matches!(user.role.as_str(), "admin" | "manager")
+/// 運行管理者でなければ 403 `{"error":"not_manager"}` で止める (handler に届かない。本文は error の文字だけ)。
+/// ログインの役割で決まらないときだけ結び付いた社員を 1 回引く。DB に届かなければ 500
+async fn require_manager(
+    State(state): State<BookState>,
+    Extension(user): Extension<AuthUser>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if !is_login_manager(&user) {
+        match state
+            .store
+            .linked_employee(user.tenant_id, user.user_id)
+            .await
+        {
+            Ok(employee) if is_manager(&user, employee.as_ref()) => {}
+            Ok(_) => return error(StatusCode::FORBIDDEN, "not_manager"),
+            Err(_) => return internal(&state, "manager: db"),
+        }
+    }
+    next.run(req).await
 }
 
 /// パスの source と code を確かめる (source は 2 つのどちらか、code は前後の空白を除いて 1〜64 文字)
@@ -150,8 +173,23 @@ async fn health() -> Json<Value> {
     Json(json!({ "ok": true }))
 }
 
-async fn me(Extension(user): Extension<AuthUser>) -> Json<Value> {
-    Json(json!({ "tenant_id": user.tenant_id, "email": user.email }))
+/// 誰でも呼べる (運行管理者でなくても)。結び付いた社員を 1 回引いて、開けるか (`allowed`) と社員を返す
+async fn me(State(state): State<BookState>, Extension(user): Extension<AuthUser>) -> Response {
+    let employee = match state
+        .store
+        .linked_employee(user.tenant_id, user.user_id)
+        .await
+    {
+        Ok(e) => e,
+        Err(_) => return internal(&state, "me: db"),
+    };
+    Json(json!({
+        "tenant_id": user.tenant_id,
+        "email": user.email,
+        "allowed": is_manager(&user, employee.as_ref()),
+        "employee": employee,
+    }))
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -214,15 +252,12 @@ async fn get_vehicle_book(
     Json(book).into_response()
 }
 
-/// 毎朝のメールの確認 (送らずに件名と HTML を返す。書ける人だけ)。材料と組み立ては `/vehicle-book` と同じ
+/// 毎朝のメールの確認 (送らずに件名と HTML を返す)。材料と組み立ては `/vehicle-book` と同じ
 async fn get_mail_preview(
     State(state): State<BookState>,
     Extension(user): Extension<AuthUser>,
     query: Result<Query<BookQuery>, QueryRejection>,
 ) -> Response {
-    if !can_write(&user) {
-        return error(StatusCode::FORBIDDEN, "forbidden");
-    }
     let Some(date) = query_date(query) else {
         return error(StatusCode::BAD_REQUEST, "invalid_date");
     };
@@ -235,7 +270,7 @@ async fn get_mail_preview(
     Json(json!({ "subject": subject, "html": html })).into_response()
 }
 
-/// その日の点呼簿のメールを、ログインした人の会社の宛先 (グループ「点呼簿」) へ今すぐ送る (書ける人だけ)。
+/// その日の点呼簿のメールを、ログインした人の会社の宛先 (グループ「点呼簿」) へ今すぐ送る。
 /// 会社 1 つぶんの処理は毎朝のメールと同じ ([`morning_mail::recipients`]・[`morning_mail::send_book`])。
 /// ほかの会社には送らない (送る会社の列挙は使わない)。ログは固定の語と件数だけ
 async fn post_mail_send(
@@ -243,9 +278,6 @@ async fn post_mail_send(
     Extension(user): Extension<AuthUser>,
     query: Result<Query<BookQuery>, QueryRejection>,
 ) -> Response {
-    if !can_write(&user) {
-        return error(StatusCode::FORBIDDEN, "forbidden");
-    }
     let Some(date) = query_date(query) else {
         return error(StatusCode::BAD_REQUEST, "invalid_date");
     };
@@ -319,9 +351,6 @@ async fn put_source(
     Path((source, code)): Path<(String, String)>,
     body: Result<Json<PutBody>, JsonRejection>,
 ) -> Response {
-    if !can_write(&user) {
-        return error(StatusCode::FORBIDDEN, "forbidden");
-    }
     let code = match source_key(&source, &code) {
         Ok(c) => c,
         Err(code) => return error(StatusCode::BAD_REQUEST, code),
@@ -346,9 +375,6 @@ async fn delete_source(
     Extension(user): Extension<AuthUser>,
     Path((source, code)): Path<(String, String)>,
 ) -> Response {
-    if !can_write(&user) {
-        return error(StatusCode::FORBIDDEN, "forbidden");
-    }
     let code = match source_key(&source, &code) {
         Ok(c) => c,
         Err(code) => return error(StatusCode::BAD_REQUEST, code),
@@ -404,9 +430,6 @@ async fn post_link(
     Extension(user): Extension<AuthUser>,
     body: Result<Json<LinkBody>, JsonRejection>,
 ) -> Response {
-    if !can_write(&user) {
-        return error(StatusCode::FORBIDDEN, "forbidden");
-    }
     let Ok(Json(body)) = body else {
         return error(StatusCode::BAD_REQUEST, "invalid_body");
     };
@@ -510,9 +533,6 @@ async fn post_location(
     Extension(user): Extension<AuthUser>,
     body: Result<Json<LocationBody>, JsonRejection>,
 ) -> Response {
-    if !can_write(&user) {
-        return error(StatusCode::FORBIDDEN, "forbidden");
-    }
     let Ok(Json(b)) = body else {
         return error(StatusCode::BAD_REQUEST, "invalid_body");
     };
@@ -557,9 +577,6 @@ async fn post_locations_bulk(
     Extension(user): Extension<AuthUser>,
     body: Result<Json<BulkLocationBody>, JsonRejection>,
 ) -> Response {
-    if !can_write(&user) {
-        return error(StatusCode::FORBIDDEN, "forbidden");
-    }
     let Ok(Json(b)) = body else {
         return error(StatusCode::BAD_REQUEST, "invalid_body");
     };
@@ -656,9 +673,6 @@ async fn post_entry(
     Extension(user): Extension<AuthUser>,
     body: Result<Json<EntryBody>, JsonRejection>,
 ) -> Response {
-    if !can_write(&user) {
-        return error(StatusCode::FORBIDDEN, "forbidden");
-    }
     let Ok(Json(body)) = body else {
         return error(StatusCode::BAD_REQUEST, "invalid_body");
     };
@@ -717,6 +731,7 @@ async fn get_entries(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::auth::LinkedEmployee;
     use crate::book::DtakoOp;
     use crate::book::LocationCandidate;
     use crate::book::{DbBook, Employee, Office, TenkoRec};
@@ -738,6 +753,10 @@ pub(crate) mod tests {
     const TENANT: &str = "11111111-1111-4111-8111-111111111111";
     const USER: &str = "22222222-2222-4222-8222-222222222222";
     const OFFICE: &str = "33333333-3333-4333-8333-333333333333";
+    /// 社員に結び付かない人
+    const OUTSIDER: &str = "44444444-4444-4444-8444-444444444444";
+    /// 結び付いた社員が driver だけの人
+    const DRIVER: &str = "55555555-5555-4555-8555-555555555555";
 
     /// 偽物の DB。結果を差し、呼ばれた引数を記録する (毎朝のメールのテストも使う)
     pub(crate) struct FakeStore {
@@ -760,7 +779,27 @@ pub(crate) mod tests {
         pub(crate) mail_tenants: Result<Vec<Uuid>, StoreError>,
         /// テナントごとの宛先 (無いテナントはグループ無し)
         pub(crate) recipients: HashMap<Uuid, Result<Recipients, StoreError>>,
+        /// ログインした人ごとの結び付いた社員 (無い人は結び付き無し。削除された社員も SQL で結び付かないので同じ)
+        linked: HashMap<Uuid, LinkedEmployee>,
+        linked_fails: bool,
+        /// linked_employee を引いた回数 (calls には入れない)
+        linked_calls: Mutex<usize>,
         pub(crate) calls: Mutex<Vec<String>>,
+    }
+
+    /// USER (viewer) は運行管理者の社員に、DRIVER は driver だけの社員に結び付く
+    fn linked() -> HashMap<Uuid, LinkedEmployee> {
+        let employee = |name: &str, role: &[&str]| LinkedEmployee {
+            name: name.into(),
+            role: role.iter().map(|r| (*r).to_owned()).collect(),
+        };
+        HashMap::from([
+            (
+                USER.parse().unwrap(),
+                employee("管理者甲", &["driver", "manager"]),
+            ),
+            (DRIVER.parse().unwrap(), employee("佐藤", &["driver"])),
+        ])
     }
 
     impl FakeStore {
@@ -896,6 +935,9 @@ pub(crate) mod tests {
                 }]),
                 mail_tenants: Ok(vec![]),
                 recipients: HashMap::new(),
+                linked: linked(),
+                linked_fails: false,
+                linked_calls: Mutex::new(0),
                 calls: Mutex::new(vec![]),
             }
         }
@@ -919,12 +961,19 @@ pub(crate) mod tests {
                 entries: Err(StoreError),
                 mail_tenants: Err(StoreError),
                 recipients: HashMap::new(),
+                linked: linked(),
+                linked_fails: false,
+                linked_calls: Mutex::new(0),
                 calls: Mutex::new(vec![]),
             }
         }
 
         fn call(&self, s: String) {
             self.calls.lock().unwrap().push(s);
+        }
+
+        fn linked_calls(&self) -> usize {
+            *self.linked_calls.lock().unwrap()
         }
     }
 
@@ -1097,6 +1146,21 @@ pub(crate) mod tests {
                 .unwrap_or(Ok(Recipients::default()));
             Box::pin(async move { r })
         }
+
+        fn linked_employee(
+            &self,
+            t: Uuid,
+            u: Uuid,
+        ) -> BoxFuture<'_, Result<Option<LinkedEmployee>, StoreError>> {
+            *self.linked_calls.lock().unwrap() += 1;
+            assert_eq!(t, tenant());
+            let r = if self.linked_fails {
+                Err(StoreError)
+            } else {
+                Ok(self.linked.get(&u).cloned())
+            };
+            Box::pin(async move { r })
+        }
     }
 
     fn candidate(n: u128, offices: &[&str]) -> LocationCandidate {
@@ -1196,6 +1260,19 @@ pub(crate) mod tests {
         headers_as("viewer")
     }
 
+    /// viewer で、user の id だけ差し替えたヘッダー
+    fn viewer_as(user: &'static str) -> Vec<(&'static str, &'static str)> {
+        headers_as("viewer")
+            .into_iter()
+            .map(|(k, v)| (k, if k == "X-User-ID" { user } else { v }))
+            .collect()
+    }
+
+    /// 運行管理者でない人 (viewer で社員に結び付かない)
+    fn outsider_headers() -> Vec<(&'static str, &'static str)> {
+        viewer_as(OUTSIDER)
+    }
+
     fn ok_harness() -> Harness {
         harness(FakeStore::ok(), Some(fake()))
     }
@@ -1209,16 +1286,173 @@ pub(crate) mod tests {
         assert!(h.calls().is_empty());
     }
 
+    const ME: &str = "/api/tenko-book/me";
+
     #[tokio::test]
-    async fn me_returns_tenant_and_email() {
-        let (status, body) = ok_harness()
-            .call("GET", "/api/tenko-book/me", &user_headers(), None)
+    async fn me_returns_tenant_email_allowed_and_employee() {
+        let me = |allowed: bool, employee: Value| {
+            json!({
+                "tenant_id": TENANT, "email": "a@example.com",
+                "allowed": allowed, "employee": employee,
+            })
+        };
+        let manager = json!({ "name": "管理者甲", "role": ["driver", "manager"] });
+        let driver = json!({ "name": "佐藤", "role": ["driver"] });
+        for (headers, want) in [
+            // viewer で結び付いた社員が manager → 開ける
+            (user_headers(), me(true, manager)),
+            // 社員が driver だけ → 開けない (社員は返す)
+            (viewer_as(DRIVER), me(false, driver)),
+            // 結び付き無し → 開けない。運行管理者でなくても /me は 200
+            (outsider_headers(), me(false, Value::Null)),
+            // ログインの役割が admin / manager なら結び付き無しでも開ける
+            (
+                headers_as("admin")
+                    .into_iter()
+                    .map(|(k, v)| (k, if k == "X-User-ID" { OUTSIDER } else { v }))
+                    .collect(),
+                me(true, Value::Null),
+            ),
+        ] {
+            let h = ok_harness();
+            let (status, body) = h.call("GET", ME, &headers, None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body, want);
+            // 結び付きの照会は 1 回だけ。点呼の中身は読まない
+            assert_eq!(h.store.linked_calls(), 1);
+            assert!(h.calls().is_empty());
+        }
+        // DB に届かなければ 500 (固定の語)
+        let mut store = FakeStore::ok();
+        store.linked_fails = true;
+        let h = harness(store, None);
+        let got = h.call("GET", ME, &user_headers(), None).await;
+        assert_eq!(
+            got,
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "error": "internal_error" })
+            )
+        );
+        assert_eq!(h.logs(), ["me: db"]);
+    }
+
+    /// /me 以外の口 (読みも書きも) の (method, path, body)
+    fn managed_routes() -> Vec<(&'static str, &'static str, Option<String>)> {
+        vec![
+            ("GET", "/api/tenko-book/book?date=2026-12-07", None),
+            ("GET", "/api/tenko-book/vehicle-book?date=2026-12-07", None),
+            ("GET", "/api/tenko-book/office-sources", None),
+            (
+                "PUT",
+                "/api/tenko-book/office-sources/dtako_office/1",
+                Some(format!(r#"{{"office_id":"{OFFICE}"}}"#)),
+            ),
+            ("DELETE", "/api/tenko-book/office-sources/dtako_office/1", None),
+            (
+                "GET",
+                "/api/tenko-book/tenko-links?date=2026-12-07&unko_no=U1&employee_id=00000000-0000-0000-0000-000000000001",
+                None,
+            ),
+            ("POST", "/api/tenko-book/tenko-links", Some("{}".into())),
+            (
+                "GET",
+                "/api/tenko-book/tenko-locations?tenko_record_id=00000000-0000-0000-0000-0000000002bc",
+                None,
+            ),
+            ("POST", "/api/tenko-book/tenko-locations", Some("{}".into())),
+            ("POST", "/api/tenko-book/tenko-locations/bulk", Some("{}".into())),
+            (
+                "GET",
+                "/api/tenko-book/entries?date=2026-12-07&row_key=U1&slot=pre",
+                None,
+            ),
+            ("POST", ENTRIES, Some(entry_body(json!({})))),
+            ("GET", "/api/tenko-book/mail-preview?date=2026-12-07", None),
+            ("POST", MAIL_SEND, None),
+        ]
+    }
+
+    #[tokio::test]
+    async fn not_manager_is_403_everywhere_but_me() {
+        for headers in [outsider_headers(), viewer_as(DRIVER)] {
+            for (method, path, body) in managed_routes() {
+                let h = ok_harness();
+                let got = h.call(method, path, &headers, body.as_deref()).await;
+                // 本文は error の文字だけ (点呼の中身・宛先・社員の名前を返さない)
+                assert_eq!(
+                    got,
+                    (StatusCode::FORBIDDEN, json!({ "error": "not_manager" })),
+                    "{method} {path}"
+                );
+                assert_eq!(h.store.linked_calls(), 1, "{method} {path}");
+                assert!(h.calls().is_empty(), "{method} {path}");
+                assert!(h.sent_to().is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn linked_manager_reads_and_writes_with_viewer_login() {
+        // ログインの役割が viewer でも、結び付いた社員が manager なら読めて書ける (照会は 1 リクエストで 1 回)
+        let h = ok_harness();
+        let (status, _) = h
+            .call(
+                "GET",
+                "/api/tenko-book/vehicle-book?date=2026-12-07",
+                &user_headers(),
+                None,
+            )
             .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            body,
-            json!({ "tenant_id": TENANT, "email": "a@example.com" })
-        );
+        assert_eq!(h.store.linked_calls(), 1);
+        let (status, resp) = h
+            .call(
+                "POST",
+                ENTRIES,
+                &user_headers(),
+                Some(&entry_body(json!({}))),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(resp["changed_by_user_id"], json!(USER));
+        assert_eq!(h.store.linked_calls(), 2);
+    }
+
+    #[tokio::test]
+    async fn login_manager_skips_the_lookup_and_lookup_failure_is_500() {
+        // ログインの役割が admin / manager なら結び付きを引かない
+        for role in ["admin", "manager"] {
+            let h = ok_harness();
+            let (status, _) = h
+                .call(
+                    "GET",
+                    "/api/tenko-book/vehicle-book?date=2026-12-07",
+                    &headers_as(role),
+                    None,
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{role}");
+            assert_eq!(h.store.linked_calls(), 0, "{role}");
+        }
+        // 引く必要があって DB に届かなければ 500 (handler に届かない)
+        let mut store = FakeStore::ok();
+        store.linked_fails = true;
+        let h = harness(store, Some(fake()));
+        for (method, path, body) in managed_routes() {
+            let got = h.call(method, path, &user_headers(), body.as_deref()).await;
+            assert_eq!(
+                got,
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "error": "internal_error" })
+                ),
+                "{method} {path}"
+            );
+        }
+        assert!(h.calls().is_empty());
+        assert_eq!(h.logs().len(), managed_routes().len());
+        assert!(h.logs().iter().all(|l| l == "manager: db"));
     }
 
     #[tokio::test]
@@ -1581,11 +1815,11 @@ pub(crate) mod tests {
         );
         let cases: Vec<Case> = vec![
             (
-                user_headers(),
+                outsider_headers(),
                 "/api/tenko-book/office-sources/dtako_office/1",
                 &good,
                 StatusCode::FORBIDDEN,
-                "forbidden",
+                "not_manager",
             ),
             (
                 headers_as("admin"),
@@ -1668,9 +1902,9 @@ pub(crate) mod tests {
         assert_eq!(body, Value::Null);
         assert_eq!(h.calls(), [format!("delete {TENANT} dtako_office 1")]);
 
-        let (status, body) = h.call("DELETE", path, &user_headers(), None).await;
+        let (status, body) = h.call("DELETE", path, &outsider_headers(), None).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
-        assert_eq!(body, json!({ "error": "forbidden" }));
+        assert_eq!(body, json!({ "error": "not_manager" }));
         let (status, body) = h
             .call(
                 "DELETE",
@@ -1795,10 +2029,10 @@ pub(crate) mod tests {
     async fn post_link_rejects() {
         let cases = [
             (
-                user_headers(),
+                outsider_headers(),
                 link_body(json!({})),
                 StatusCode::FORBIDDEN,
-                "forbidden",
+                "not_manager",
             ),
             (
                 headers_as("admin"),
@@ -2027,10 +2261,10 @@ pub(crate) mod tests {
     async fn post_location_rejects() {
         let cases = [
             (
-                user_headers(),
+                outsider_headers(),
                 location_body(json!({})),
                 StatusCode::FORBIDDEN,
-                "forbidden",
+                "not_manager",
             ),
             (
                 headers_as("admin"),
@@ -2125,7 +2359,12 @@ pub(crate) mod tests {
         );
 
         for (headers, body, want, code) in [
-            (user_headers(), body, StatusCode::FORBIDDEN, "forbidden"),
+            (
+                outsider_headers(),
+                body,
+                StatusCode::FORBIDDEN,
+                "not_manager",
+            ),
             (
                 headers_as("admin"),
                 r#"{"date":"x"}"#,
@@ -2341,10 +2580,10 @@ pub(crate) mod tests {
         let admin = headers_as("admin");
         let cases = [
             (
-                user_headers(),
+                outsider_headers(),
                 entry_body(json!({})),
                 StatusCode::FORBIDDEN,
-                "forbidden",
+                "not_manager",
             ),
             (
                 admin.clone(),
@@ -2562,10 +2801,10 @@ pub(crate) mod tests {
     async fn mail_preview_rejects() {
         let h = ok_harness();
         let path = "/api/tenko-book/mail-preview?date=2026-12-07";
-        let got = h.call("GET", path, &user_headers(), None).await;
+        let got = h.call("GET", path, &outsider_headers(), None).await;
         assert_eq!(
             got,
-            (StatusCode::FORBIDDEN, json!({ "error": "forbidden" }))
+            (StatusCode::FORBIDDEN, json!({ "error": "not_manager" }))
         );
         let got = h
             .call(
@@ -2653,10 +2892,10 @@ pub(crate) mod tests {
         let mut store = FakeStore::ok();
         with_recipients(&mut store, tenant(), &["a@example.com"]);
         let h = harness(store, Some(fake()));
-        let got = h.call("POST", MAIL_SEND, &user_headers(), None).await;
+        let got = h.call("POST", MAIL_SEND, &outsider_headers(), None).await;
         assert_eq!(
             got,
-            (StatusCode::FORBIDDEN, json!({ "error": "forbidden" }))
+            (StatusCode::FORBIDDEN, json!({ "error": "not_manager" }))
         );
         for path in [
             "/api/tenko-book/mail-send",

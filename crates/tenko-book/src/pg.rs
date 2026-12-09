@@ -16,6 +16,7 @@ use serde::Serialize;
 use tokio_postgres::types::Type;
 use uuid::Uuid;
 
+use crate::auth::LinkedEmployee;
 use crate::book::{
     jst_day_range, office_order, DbBook, DtakoOp, Employee, LocationCandidate, Office, Source,
     TenkoRec,
@@ -215,9 +216,24 @@ pub trait Store: Send + Sync {
     fn mail_tenants(&self) -> BoxFuture<'_, Result<Vec<Uuid>, StoreError>>;
     /// その会社のグループ「点呼簿」([`crate::morning_mail::MAIL_GROUP`]) の宛先
     fn mail_recipients(&self, tenant_id: Uuid) -> BoxFuture<'_, Result<Recipients, StoreError>>;
+    /// ログインした人 (users.id) に結び付いた社員 (無い・削除済みなら `None`)。運行管理者の判定と `/me` が使う
+    fn linked_employee(
+        &self,
+        tenant_id: Uuid,
+        user_id: Uuid,
+    ) -> BoxFuture<'_, Result<Option<LinkedEmployee>, StoreError>>;
 }
 
 pub mod sql {
+    /// ログインした人に結び付いた社員 ($1 tenant_id / $2 users.id → name, role)。
+    /// ippoan/alc-measurements-worker の `crates/measurements/src/bp_settings.rs` の `sql::ME` の写し
+    /// (alc-app の運行管理者の入口と同じ結び付け): users.lineworks_id と bp_notify_settings.lineworks_user_id
+    /// (どちらも LINE WORKS の userId) を突き合わせ、削除されていない社員だけ
+    pub const ME: &str = "SELECT e.name, e.role FROM alc_api.users u \
+         JOIN alc_api.bp_notify_settings s ON s.tenant_id = u.tenant_id AND s.lineworks_user_id = u.lineworks_id \
+         JOIN alc_api.employees e ON e.tenant_id = s.tenant_id AND e.id = s.employee_id AND e.deleted_at IS NULL \
+         WHERE u.tenant_id = $1 AND u.id = $2";
+
     /// 毎朝のメールを送る会社 (SECURITY DEFINER の関数、alc-migrations 237。nil のテナントの transaction で呼ぶ)
     pub const MAIL_TENANTS: &str = "SELECT t FROM alc_api.list_tenko_book_mail_tenants() AS t";
 
@@ -445,6 +461,7 @@ impl TxOutput for LocationCandidate {}
 impl TxOutput for LocationHistory {}
 impl TxOutput for EntryHistory {}
 impl TxOutput for Recipients {}
+impl TxOutput for LinkedEmployee {}
 
 /// 足した行の created_at (transaction の外へ持ち出す印。kit の版によっては DateTime に TxOutput が無い)
 struct Created(DateTime<Utc>);
@@ -1104,6 +1121,32 @@ impl Store for PgStore {
             .map_err(|_| StoreError)
         })
     }
+
+    fn linked_employee(
+        &self,
+        tenant_id: Uuid,
+        user_id: Uuid,
+    ) -> BoxFuture<'_, Result<Option<LinkedEmployee>, StoreError>> {
+        Box::pin(async move {
+            let mut pg = self.0.lock().await;
+            pg.tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move {
+                    let row = tx
+                        .query_typed_opt(
+                            sql::ME,
+                            &[(&tenant_id, Type::UUID), (&user_id, Type::UUID)],
+                        )
+                        .await?;
+                    Ok(row.map(|r| LinkedEmployee {
+                        name: r.get(0),
+                        role: r.get::<_, Option<Vec<String>>>(1).unwrap_or_default(),
+                    }))
+                })
+            })
+            .await
+            .map_err(|_| StoreError)
+        })
+    }
 }
 
 /// LOCATION_INSERT・LOCATION_BULK_INSERT の引数
@@ -1233,6 +1276,14 @@ impl Store for NoStore {
     }
 
     fn mail_recipients(&self, _: Uuid) -> BoxFuture<'_, Result<Recipients, StoreError>> {
+        Box::pin(async { Err(StoreError) })
+    }
+
+    fn linked_employee(
+        &self,
+        _: Uuid,
+        _: Uuid,
+    ) -> BoxFuture<'_, Result<Option<LinkedEmployee>, StoreError>> {
         Box::pin(async { Err(StoreError) })
     }
 }

@@ -8,11 +8,11 @@
 # pg.rs (SQL を流す薄い写し替えと、health 用の NoStore) は実 DB のテストを持たないので登録しない。
 # worker 本体 (直下の src/、wasm 専用) は native で計測できないので対象外。
 
-# 認可 (AuthUser が在ること)
+# 認可 (AuthUser が在ること・運行管理者の判定)
 [[files]]
 path = "crates/tenko-book/src/auth.rs"
 
-# 口 (health・me・book・vehicle-book・office-sources・tenko-links・tenko-locations・entries・mail-preview・mail-send と、認可の 401・書き込みの 403・入力の 400)
+# 口 (health・me・book・vehicle-book・office-sources・tenko-links・tenko-locations・entries・mail-preview・mail-send と、認可の 401・運行管理者でない 403・入力の 400)
 [[files]]
 path = "crates/tenko-book/src/routes.rs"
 
