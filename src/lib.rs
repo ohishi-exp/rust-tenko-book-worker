@@ -121,13 +121,18 @@ async fn fetch(req: HttpRequest, env: Env, _ctx: Context) -> Result<Response<Bod
     Ok(resp)
 }
 
+/// 一時の試しの Cron (00:00 UTC = 09:00 日本時間)。wrangler.toml の `[triggers]` と一緒に外す
+const TEMP_TEST_CRON: &str = "0 0 * * *";
+
 /// 定時実行 (wrangler.toml の `[triggers]`、本番だけ)。`morning_mail::CRON` (毎朝 07:00 日本時間) で、昨日 (日本時間) の
 /// 点呼簿を notify のグループ「点呼簿」へ送る (crates/tenko-book の `morning_mail::run`)。送り終えるまで待つ。
 /// ログは固定の語と件数だけ
 #[event(scheduled)]
 async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
     let log = log_sink();
-    if event.cron() != morning_mail::CRON {
+    // 一時: 12/10 09:00 日本時間 (00:00 UTC) の 1 回だけ、毎朝のメールの流れを本番で試す。試し終えたら外す
+    // (wrangler.toml の crons と一緒に。Refs ohishi-exp/nuxt-tenko-book#1)
+    if event.cron() != morning_mail::CRON && event.cron() != TEMP_TEST_CRON {
         log("morning-mail: skipped: unknown cron");
         return;
     }
