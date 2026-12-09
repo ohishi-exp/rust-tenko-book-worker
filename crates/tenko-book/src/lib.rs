@@ -7,7 +7,8 @@
 //! - [`carins`] — 電子車検証の登録年月日をデジタコの車両に結ぶ (純関数)
 //! - [`entry`] — 点呼簿に手で書き足す欄の content の検査と、行ごとの効いている手書き (純関数)
 //! - [`ichiban`] — 一番星 Worker の口の抽象と応答の解釈
-//! - [`morning_mail`] — 毎朝 7 時に昨日の点呼簿を notify のグループ「点呼簿」へ送る (送り手 [`morning_mail::Mailer`] は worker が差す)
+//! - [`morning_mail`] — 毎朝 7 時に昨日の点呼簿を notify のグループ「点呼簿」へ送る (送り手 [`morning_mail::Mailer`] は worker が差す)。
+//!   会社 1 つぶんの処理は口 `POST /mail-send` (今すぐ送る) と共有
 //! - [`pg`] — DB の読み書きの抽象と、SQL を流す 1 か所 (`tenant_tx` + `query_typed` 系だけ)
 //! - [`routes`] — 口 (`/api/tenko-book/…`)
 //! - [`vehicle_book`] — 車両の点呼簿の組み立て (純関数。1 行 = 車両)

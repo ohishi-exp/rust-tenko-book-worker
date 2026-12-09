@@ -29,6 +29,10 @@
 //!
 //! - `GET /api/tenko-book/mail-preview?date=YYYY-MM-DD` — 毎朝のメール ([`crate::morning_mail`]) の確認。送らずに
 //!   `{subject, html}` を返す (`book_mail::compose`。材料と組み立ては `/vehicle-book` と同じ)。admin / manager だけ (それ以外 403)
+//! - `POST /api/tenko-book/mail-send?date=YYYY-MM-DD` — その日の点呼簿のメールを**ログインした人の会社だけ**へ今すぐ送る。
+//!   中身・宛先・送り方は毎朝のメールと同じ (`morning_mail::recipients` → `morning_mail::send_book`)。admin / manager だけ (それ以外 403)。
+//!   送り手が無い環境は 503 `mail_unavailable`、宛先 0 人 (グループ無しを含む) は送らずに 409 `no_recipients`。
+//!   200 `{sent, failed}` (宛先ごとの成否の数。メールアドレスは返さない)。連打の防止は画面に任せる
 //!
 //! 対応表・手で借りる点呼・場所の登録・手書きの書き込みは role が admin か manager のときだけ (それ以外 403)。
 //! 書き込みの `reason` は任意 (省略・空・空白だけなら「（未記入）」で保存する)。
@@ -56,6 +60,7 @@ use crate::book::{self, is_source, jst_day_range, location_plan, Source};
 use crate::book_mail;
 use crate::entry::{check_content, check_row_key, EntrySlot};
 use crate::ichiban::{self, IchibanApi};
+use crate::morning_mail::{self, Mailer, Skip};
 use crate::pg::{NewEntry, NewLocation, NewTenkoLink, Store};
 use crate::vehicle_book::{self, LinkKind};
 
@@ -74,6 +79,8 @@ pub struct BookState {
     pub store: Arc<dyn Store>,
     /// 一番星 Worker の binding。無い環境 (staging) では `None` (一番星なしで組み立てる)
     pub ichiban: Option<Arc<dyn IchibanApi>>,
+    /// メールの送り手 (`send_email` の binding と差出人)。無い環境では `None` (`/mail-send` は 503)
+    pub mailer: Option<Arc<dyn Mailer>>,
     pub log: LogSink,
 }
 
@@ -107,6 +114,7 @@ fn tenant_router() -> Router<BookState> {
         )
         .route("/tenko-book/entries", get(get_entries).post(post_entry))
         .route("/tenko-book/mail-preview", get(get_mail_preview))
+        .route("/tenko-book/mail-send", post(post_mail_send))
         .route_layer(middleware::from_fn(require_auth_user))
         .layer(middleware::from_fn(require_tenant_header))
 }
@@ -224,6 +232,56 @@ async fn get_mail_preview(
     let ichiban = load_ichiban(&state, date, "mail-preview: ichiban unavailable").await;
     let (subject, html) = book_mail::compose(&vehicle_book::build(date, &db, ichiban.as_ref()));
     Json(json!({ "subject": subject, "html": html })).into_response()
+}
+
+/// その日の点呼簿のメールを、ログインした人の会社の宛先 (グループ「点呼簿」) へ今すぐ送る (書ける人だけ)。
+/// 会社 1 つぶんの処理は毎朝のメールと同じ ([`morning_mail::recipients`]・[`morning_mail::send_book`])。
+/// ほかの会社には送らない (送る会社の列挙は使わない)。ログは固定の語と件数だけ
+async fn post_mail_send(
+    State(state): State<BookState>,
+    Extension(user): Extension<AuthUser>,
+    query: Result<Query<BookQuery>, QueryRejection>,
+) -> Response {
+    if !can_write(&user) {
+        return error(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let Some(date) = query_date(query) else {
+        return error(StatusCode::BAD_REQUEST, "invalid_date");
+    };
+    let Some(mailer) = state.mailer.clone() else {
+        (state.log)("mail-send: no mailer");
+        return error(StatusCode::SERVICE_UNAVAILABLE, "mail_unavailable");
+    };
+    let store = state.store.as_ref();
+    let to = match morning_mail::recipients(store, user.tenant_id).await {
+        Ok(to) => to,
+        Err(Skip::NoGroup | Skip::NoRecipients) => {
+            return error(StatusCode::CONFLICT, "no_recipients");
+        }
+        Err(Skip::Db) => return internal(&state, "mail-send: recipients: db"),
+    };
+    let ichiban = load_ichiban(&state, date, "mail-send: ichiban unavailable").await;
+    let Some(s) = morning_mail::send_book(
+        store,
+        ichiban.as_ref(),
+        mailer.as_ref(),
+        user.tenant_id,
+        date,
+        to,
+    )
+    .await
+    else {
+        return internal(&state, "mail-send: book: db");
+    };
+    for stage in &s.failed {
+        (state.log)(&format!("mail-send: send failed: {stage}"));
+    }
+    (state.log)(&format!(
+        "mail-send: sent={} failed={}",
+        s.sent,
+        s.failed.len()
+    ));
+    Json(json!({ "sent": s.sent, "failed": s.failed.len() })).into_response()
 }
 
 async fn get_sources(
@@ -661,6 +719,7 @@ pub(crate) mod tests {
     use crate::book::LocationCandidate;
     use crate::book::{DbBook, Employee, Office, TenkoRec};
     use crate::ichiban::tests::{fake, FakeIchiban};
+    use crate::morning_mail::tests::FakeMailer;
     use crate::pg::{
         EntryHistory, LocationHistory, Recipients, SourcesData, StoreError, TenkoLinkHistory,
         TenkoRecordRef,
@@ -1050,6 +1109,7 @@ pub(crate) mod tests {
     struct Harness {
         store: Arc<FakeStore>,
         logs: Arc<Mutex<Vec<String>>>,
+        mailer: Arc<FakeMailer>,
         state: BookState,
     }
 
@@ -1057,12 +1117,19 @@ pub(crate) mod tests {
         let store = Arc::new(store);
         let logs = Arc::new(Mutex::new(vec![]));
         let sink = logs.clone();
+        let mailer = Arc::new(FakeMailer::default());
         let state = BookState {
             store: store.clone(),
             ichiban: ichiban.map(|i| Arc::new(i) as Arc<dyn IchibanApi>),
+            mailer: Some(mailer.clone() as Arc<dyn Mailer>),
             log: Arc::new(move |m: &str| sink.lock().unwrap().push(m.to_owned())),
         };
-        Harness { store, logs, state }
+        Harness {
+            store,
+            logs,
+            mailer,
+            state,
+        }
     }
 
     impl Harness {
@@ -1072,6 +1139,17 @@ pub(crate) mod tests {
 
         fn logs(&self) -> Vec<String> {
             self.logs.lock().unwrap().clone()
+        }
+
+        /// 送ったメールの宛先 (偽物の送り手が記録したもの)
+        fn sent_to(&self) -> Vec<String> {
+            self.mailer
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|m| m.to.clone())
+                .collect()
         }
 
         async fn call(
@@ -2472,5 +2550,152 @@ pub(crate) mod tests {
         let (status, _) = h.call("GET", path, &headers_as("admin"), None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(h.logs(), ["mail-preview: ichiban unavailable"]);
+    }
+
+    const MAIL_SEND: &str = "/api/tenko-book/mail-send?date=2026-12-07";
+
+    fn tenant() -> Uuid {
+        TENANT.parse().unwrap()
+    }
+
+    fn with_recipients(store: &mut FakeStore, t: Uuid, emails: &[&str]) {
+        store.recipients.insert(
+            t,
+            Ok(Recipients {
+                group_exists: true,
+                emails: emails.iter().map(|e| e.to_string()).collect(),
+            }),
+        );
+    }
+
+    #[tokio::test]
+    async fn mail_send_sends_only_to_own_tenant() {
+        for role in ["admin", "manager"] {
+            let other = Uuid::from_u128(99);
+            let mut store = FakeStore::ok();
+            // 送る会社の列挙にほかの会社が居ても、ほかの会社の宛先が在っても使わない
+            store.mail_tenants = Ok(vec![other, tenant()]);
+            with_recipients(&mut store, tenant(), &["a@example.com", "fail@example.com"]);
+            with_recipients(&mut store, other, &["other@example.com"]);
+            let h = harness(store, Some(fake()));
+            let got = h.call("POST", MAIL_SEND, &headers_as(role), None).await;
+            assert_eq!(got, (StatusCode::OK, json!({ "sent": 1, "failed": 1 })));
+            assert_eq!(h.sent_to(), ["a@example.com", "fail@example.com"]);
+            let mails = h.mailer.0.lock().unwrap().clone();
+            assert_eq!(
+                mails[0].subject,
+                "【点呼簿】2026 年 12 月 7 日 ( 月 ) の点呼簿"
+            );
+            assert!(mails[0].html.contains(">佐藤</td>"));
+            assert!(mails[0].html.contains("?date=2026-12-07"));
+            assert_eq!(
+                h.calls(),
+                [
+                    format!("mail_recipients {TENANT}"),
+                    format!("vehicle_book {TENANT} 2026-12-07"),
+                ]
+            );
+            assert_eq!(
+                h.logs(),
+                ["mail-send: send failed: send", "mail-send: sent=1 failed=1"]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mail_send_rejects_readers_and_bad_dates() {
+        let mut store = FakeStore::ok();
+        with_recipients(&mut store, tenant(), &["a@example.com"]);
+        let h = harness(store, Some(fake()));
+        let got = h.call("POST", MAIL_SEND, &user_headers(), None).await;
+        assert_eq!(
+            got,
+            (StatusCode::FORBIDDEN, json!({ "error": "forbidden" }))
+        );
+        for path in [
+            "/api/tenko-book/mail-send",
+            "/api/tenko-book/mail-send?date=2026-13-01",
+        ] {
+            let got = h.call("POST", path, &headers_as("admin"), None).await;
+            assert_eq!(
+                got,
+                (StatusCode::BAD_REQUEST, json!({ "error": "invalid_date" }))
+            );
+        }
+        assert!(h.calls().is_empty());
+        assert!(h.sent_to().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mail_send_without_mailer_is_503() {
+        let mut store = FakeStore::ok();
+        with_recipients(&mut store, tenant(), &["a@example.com"]);
+        let mut h = harness(store, Some(fake()));
+        h.state.mailer = None;
+        let got = h.call("POST", MAIL_SEND, &headers_as("admin"), None).await;
+        assert_eq!(
+            got,
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({ "error": "mail_unavailable" })
+            )
+        );
+        assert!(h.calls().is_empty());
+        assert_eq!(h.logs(), ["mail-send: no mailer"]);
+    }
+
+    #[tokio::test]
+    async fn mail_send_without_recipients_is_409() {
+        // グループ無し (FakeStore::ok の既定) と、グループは在るがメンバー 0 人
+        let mut empty = FakeStore::ok();
+        with_recipients(&mut empty, tenant(), &[]);
+        for store in [FakeStore::ok(), empty] {
+            let h = harness(store, Some(fake()));
+            let got = h.call("POST", MAIL_SEND, &headers_as("admin"), None).await;
+            assert_eq!(
+                got,
+                (StatusCode::CONFLICT, json!({ "error": "no_recipients" }))
+            );
+            assert_eq!(h.calls(), [format!("mail_recipients {TENANT}")]);
+            assert!(h.sent_to().is_empty());
+            assert!(h.logs().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn mail_send_hides_db_errors_and_goes_on_without_ichiban() {
+        let internal = (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "error": "internal_error" }),
+        );
+        // 宛先の読みの失敗
+        let mut store = FakeStore::ok();
+        store.recipients.insert(tenant(), Err(StoreError));
+        let h = harness(store, Some(fake()));
+        let got = h.call("POST", MAIL_SEND, &headers_as("admin"), None).await;
+        assert_eq!(got, internal);
+        assert_eq!(h.logs(), ["mail-send: recipients: db"]);
+        // 点呼簿の読みの失敗 (送らない)
+        let mut store = FakeStore::ok();
+        with_recipients(&mut store, tenant(), &["a@example.com"]);
+        store.vehicle_book_fails = vec![tenant()];
+        let h = harness(store, Some(fake()));
+        let got = h.call("POST", MAIL_SEND, &headers_as("admin"), None).await;
+        assert_eq!(got, internal);
+        assert!(h.sent_to().is_empty());
+        assert_eq!(h.logs(), ["mail-send: book: db"]);
+        // 一番星に届かなくても送る
+        let mut store = FakeStore::ok();
+        with_recipients(&mut store, tenant(), &["a@example.com"]);
+        let h = harness(store, Some(FakeIchiban(vec![])));
+        let got = h.call("POST", MAIL_SEND, &headers_as("admin"), None).await;
+        assert_eq!(got, (StatusCode::OK, json!({ "sent": 1, "failed": 0 })));
+        assert_eq!(
+            h.logs(),
+            [
+                "mail-send: ichiban unavailable",
+                "mail-send: sent=1 failed=0"
+            ]
+        );
     }
 }
