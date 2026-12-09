@@ -8,9 +8,11 @@
 //! - 所属は一番星 (社員C → 部門C) とデジタコ (その日の運行の営業所) の 2 つを対応表で点呼の営業所に変換し、
 //!   **両方そろって・両方とも対応表にあって・同じ営業所**のときだけその営業所の行にする。それ以外はすべて所属未確定
 //!   (理由は [`Reason`]。複数当たるなら mismatch → ichiban_missing → dtako_missing → unmapped の順で先のもの)
+//! - 一番星の明細の `kind` ([`TripKind`]): その日に積んだ (`load`) ものだけで乗務員と所属を決める。前の日に積んだもの
+//!   (`transit` = 途中の日 / `unload` = その日に降ろす) は、すでに居る乗務員の行の `trips` に足すだけ
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
 use serde::Serialize;
@@ -145,15 +147,30 @@ pub struct DbBook {
     pub sources: Vec<Source>,
 }
 
+/// 明細とその日の関わり。並び (`Ord`) は行の `trips` の並び: 降し → 積み → 走行中
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TripKind {
+    /// 前の日に積み、その日に降ろす (納入年月日 == その日)
+    Unload,
+    /// その日に積んだ (売上年月日 == その日。今までの行)
+    Load,
+    /// 前の日に積み、その日より後に降ろす (その日 < 納入年月日)。途中の日
+    Transit,
+}
+
 /// 一番星の運転日報明細の 1 行 (運行の様子)
 #[derive(Debug, Clone, PartialEq)]
 pub struct IchibanTrip {
     pub driver_code: String,
-    /// 車輌C (`vehicle_number`。`/book` は使わない)
+    /// 車輌C (`vehicle_number`)
     pub vehicle_code: String,
     pub customer_name: String,
     pub origin: String,
     pub dest: String,
+    /// その日に積んだ (`Load`) か、前の日に積んだもの (`Transit`・`Unload`) か。
+    /// 前の日のものは行の所属や行の有無を変えず、すでにある行の `trips` に足すだけ
+    pub kind: TripKind,
 }
 
 /// 一番星から読んだもの (3 本とも届いたときだけ在る)
@@ -250,6 +267,8 @@ pub struct Trip {
     pub customer_name: String,
     pub origin: String,
     pub dest: String,
+    /// `"load"` | `"transit"` | `"unload"`
+    pub kind: TripKind,
 }
 
 /// 点呼簿の 1 行 (乗務員 1 人)
@@ -489,7 +508,24 @@ pub(crate) fn to_trip(t: &IchibanTrip) -> Trip {
         customer_name: t.customer_name.clone(),
         origin: t.origin.clone(),
         dest: t.dest.clone(),
+        kind: t.kind,
     }
+}
+
+/// 行の `trips` を並べる: 降し → 積み → 走行中 (同じ種類の中は来た順)。降し・走行中は同じ着地の重複を 1 つにまとめる
+pub(crate) fn order_trips(trips: &mut Vec<Trip>) {
+    trips.sort_by_key(|t| t.kind);
+    let mut seen: HashSet<(TripKind, String)> = HashSet::new();
+    trips.retain(|t| t.kind == TripKind::Load || seen.insert((t.kind, t.dest.clone())));
+}
+
+/// その日の明細 (積み) と、前の日の明細 (走行中・降し) に分ける
+pub(crate) fn split_trips(ichiban: Option<&Ichiban>) -> (Vec<&IchibanTrip>, Vec<&IchibanTrip>) {
+    ichiban
+        .map(|i| i.trips.as_slice())
+        .unwrap_or_default()
+        .iter()
+        .partition(|t| t.kind == TripKind::Load)
 }
 
 /// デジタコの壁時計 (末尾 Z) で見た、JST のその日の範囲 (半開区間)。当日 00:00Z 〜 翌日 00:00Z
@@ -740,13 +776,23 @@ pub fn build(date: NaiveDate, db: &DbBook, ichiban: Option<&Ichiban>) -> Book {
     // 乗務員 (3 つの和) と、運行の様子
     let mut members: BTreeSet<Uuid> = records.keys().chain(ops.keys()).copied().collect();
     let mut trips: HashMap<Uuid, Vec<Trip>> = HashMap::new();
-    for t in ichiban.map(|i| i.trips.as_slice()).unwrap_or_default() {
+    let (loaded, carried) = split_trips(ichiban);
+    for t in loaded {
         // employees に居ない driver_code は捨てる
         if let Some(e) = by_driver_cd.get(t.driver_code.trim()) {
             members.insert(e.id);
             trips.entry(e.id).or_default().push(to_trip(t));
         }
     }
+    // 前の日の明細は、乗務員がすでに居るときだけその人の行に足す (乗務員も所属も変えない)
+    for t in carried {
+        if let Some(e) = by_driver_cd.get(t.driver_code.trim()) {
+            if members.contains(&e.id) {
+                trips.entry(e.id).or_default().push(to_trip(t));
+            }
+        }
+    }
+    trips.values_mut().for_each(order_trips);
 
     let mapping = mapping(&db.sources);
     let mut by_office: HashMap<Uuid, Vec<Row>> = HashMap::new();
@@ -913,6 +959,7 @@ mod tests {
             customer_name: customer.into(),
             origin: "釧路".into(),
             dest: "帯広".into(),
+            kind: TripKind::Load,
         }
     }
 
@@ -1109,6 +1156,75 @@ mod tests {
         assert_eq!(v["location"], Value::Null);
     }
 
+    fn carried(cd: &str, dest: &str, kind: TripKind) -> IchibanTrip {
+        IchibanTrip {
+            dest: dest.into(),
+            kind,
+            ..trip(cd, "")
+        }
+    }
+
+    /// 行の trips を空にした点呼簿 (前の日の明細で trips 以外が変わらないことを見る)
+    fn without_trips(mut book: Book) -> Book {
+        for r in book.offices.iter_mut().flat_map(|o| o.rows.iter_mut()) {
+            r.trips.clear();
+        }
+        for u in &mut book.unassigned {
+            u.row.trips.clear();
+        }
+        book
+    }
+
+    #[test]
+    fn carried_trips_join_existing_rows_only() {
+        let mut db = db();
+        db.employees.push(emp(10, "小林", Some("110"), true));
+        let base = build(day(), &db, Some(&ichiban()));
+        let mut ich = ichiban();
+        ich.trips.extend([
+            carried("101", "福岡", TripKind::Transit),
+            carried("101", "福岡", TripKind::Transit),
+            carried("101", "大阪", TripKind::Unload),
+            // その日に何も無い乗務員 (110) と employees に居ない運転手C の前の日の明細は捨てる (行も所属未確定も増えない)
+            carried("110", "福岡", TripKind::Transit),
+            carried("555", "福岡", TripKind::Unload),
+        ]);
+        let book = build(day(), &db, Some(&ich));
+        let row = &book.offices[0].rows[0];
+        assert_eq!(row.name, "佐藤");
+        // 降し → 積み → 走行中。同じ着地の走行中はまとめる
+        let got: Vec<_> = row
+            .trips
+            .iter()
+            .map(|t| (t.kind, t.customer_name.as_str(), t.dest.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (TripKind::Unload, "", "大阪"),
+                (TripKind::Load, "得意先甲", "帯広"),
+                (TripKind::Load, "得意先乙", "帯広"),
+                (TripKind::Transit, "", "福岡"),
+            ]
+        );
+        assert_eq!(
+            serde_json::to_value(&row.trips[0]).unwrap()["kind"],
+            "unload"
+        );
+        assert_eq!(
+            serde_json::to_value(&row.trips[3]).unwrap()["kind"],
+            "transit"
+        );
+        // 乗務員・所属・所属未確定は変わらない
+        assert!(!book
+            .offices
+            .iter()
+            .flat_map(|o| &o.rows)
+            .chain(book.unassigned.iter().map(|u| &u.row))
+            .any(|r| r.name == "小林"));
+        assert_eq!(without_trips(book), without_trips(base));
+    }
+
     #[test]
     fn builds_offices_and_unassigned() {
         let book = build(day(), &db(), Some(&ichiban()));
@@ -1146,8 +1262,8 @@ mod tests {
         assert_eq!(
             row["trips"],
             json!([
-                { "customer_name": "得意先甲", "origin": "釧路", "dest": "帯広" },
-                { "customer_name": "得意先乙", "origin": "釧路", "dest": "帯広" },
+                { "customer_name": "得意先甲", "origin": "釧路", "dest": "帯広", "kind": "load" },
+                { "customer_name": "得意先乙", "origin": "釧路", "dest": "帯広", "kind": "load" },
             ])
         );
 
