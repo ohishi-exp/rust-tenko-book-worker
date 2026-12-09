@@ -6,7 +6,8 @@
 点呼を手で借りる (`/tenko-links`、migration 234 `tenko_book_tenko_links`。追記だけ・その日の (運行NO, 乗務員, 欄) ごとの最新が `/vehicle-book` に効く)・
 過去の点呼の場所の登録 (`/tenko-locations`・`/tenko-locations/bulk`、migration 235 `tenko_record_locations`。追記だけ・点呼ごとの最新が点呼の `location` に効く)・
 手書き (`/entries`、migration 236 `tenko_book_entries`。追記だけ・(日, row_key, 欄, 鍵) ごとの最新が `/vehicle-book` の `entries` に効く。
-営業所の本日の伝達事項 `notice:<office_id>` と手で足した車両の行 `added-row:`/`added:<office_id>:<uuid>` も同じ表で、営業所の `notice`・`added_rows` に効く)・
+営業所の本日の伝達事項 `notice:<office_id>` と手で足した車両の行 `added-row:`/`added:<office_id>:<uuid>` も同じ表で、営業所の `notice`・`added_rows` に効く。運行をまとめる `merge:<運行NO>` の status `{"text":"merge"}` (null = 分ける) は、その運行を同じ車両・同じ乗務員の直前の運行の行にまとめる
+(`operations` が 2 件以上・出庫 = 最初・帰庫 = 最後・乗務前後は選び直し・`row_key` は最初の運行))・
 毎朝のメールの確認 (`/mail-preview`、送らずに `{subject, html}`。admin / manager だけ)・
 点呼簿のメールを今すぐ送る (`POST /mail-send?date=`、ログインした人の会社だけ。会社 1 つぶんの処理は毎朝のメールと同じ `morning_mail::recipients`・`send_book`。
 admin / manager だけ。送り手が無ければ 503 `mail_unavailable`・宛先 0 人は 409 `no_recipients`・200 `{sent, failed}`)。
@@ -24,7 +25,7 @@ cargo clippy --locked --target wasm32-unknown-unknown --release -- -D warnings
 worker-build --release && npx wrangler@4.144.0 deploy --dry-run
 ```
 **Rust のテストはローカルで走らせない (遅いため禁止。CI に任せる)。** CI は `cargo llvm-cov -p tenko-book` で
-lib の本数 (いま 95) を固定し、`coverage_100.toml` の 100% gate を通す。テストを足したら ci.yml の本数も上げる。
+lib の本数 (いま 101) を固定し、`coverage_100.toml` の 100% gate を通す。テストを足したら ci.yml の本数も上げる。
 実 DB のテストを足すときは `scripts/fetch-migrations.sh` (版は `scripts/ALC_MIGRATIONS_REV`) と postgres の service を CI に戻す。
 
 ## 規範

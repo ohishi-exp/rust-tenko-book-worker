@@ -24,7 +24,8 @@
 //! - `POST /api/tenko-book/entries` body `{work_date, row_key, slot, entry_key, content, reason, previous_label,
 //!   changed_by_name}` — 点呼簿の行の欄に手で書き足す (1 行足すだけ。`content: null` は手書きを消す。形は
 //!   `entry::check_content`)。営業所の表の行 (伝達事項 `notice:`・手で足した行 `added-row:`・`added:`) は鍵の形と欄を
-//!   `entry::check_row_key` が検める (違えば 400 `invalid_row_key`)。201 で足した行
+//!   `entry::check_row_key` が検める (違えば 400 `invalid_row_key`)。運行をまとめる鍵 `merge:<運行NO>` も同じく
+//!   status だけで、content は `{text: "merge"}` か null だけ (`entry::check_merge`。違えば 400 `invalid_content`)。201 で足した行
 //! - `GET /api/tenko-book/entries?date=YYYY-MM-DD&row_key=…&slot=…&entry_key=…` — その欄の手書きの履歴 (新しい順)
 //!
 //! - `GET /api/tenko-book/mail-preview?date=YYYY-MM-DD` — 毎朝のメール ([`crate::morning_mail`]) の確認。送らずに
@@ -58,7 +59,7 @@ use uuid::Uuid;
 use crate::auth::require_auth_user;
 use crate::book::{self, is_source, jst_day_range, location_plan, Source};
 use crate::book_mail;
-use crate::entry::{check_content, check_row_key, EntrySlot};
+use crate::entry::{check_content, check_merge, check_row_key, EntrySlot};
 use crate::ichiban::{self, IchibanApi};
 use crate::morning_mail::{self, Mailer, Skip};
 use crate::pg::{NewEntry, NewLocation, NewTenkoLink, Store};
@@ -635,6 +636,7 @@ fn new_entry(b: EntryBody, user: &AuthUser) -> Result<NewEntry, &'static str> {
     check_row_key(&row_key, slot)?;
     let entry_key = b.entry_key.trim().to_owned();
     let content = check_content(slot, &entry_key, b.content)?;
+    check_merge(&row_key, content.as_ref())?;
     let (reason, changed_by_name) = who(&b.reason, &b.changed_by_name)?;
     Ok(NewEntry {
         work_date: b.work_date,
@@ -2286,6 +2288,50 @@ pub(crate) mod tests {
                 assert_eq!(status, StatusCode::BAD_REQUEST, "{row_key} {slot}");
                 assert_eq!(resp, json!({ "error": "invalid_row_key" }));
                 assert!(h.calls().is_empty());
+            }
+        }
+    }
+
+    /// 運行をまとめる鍵 `merge:<運行NO>`: status だけ・content は {text: "merge"} か null だけ
+    #[tokio::test]
+    async fn post_entry_merges_operations() {
+        let merge = json!({ "text": "merge" });
+        let pre = json!({ "time": "07:00" });
+        for (row_key, slot, content, want) in [
+            ("merge:U2", "status", merge.clone(), None),
+            ("merge:U2", "status", Value::Null, None),
+            (
+                "merge:U2",
+                "status",
+                json!({ "text": "まとめる" }),
+                Some("invalid_content"),
+            ),
+            ("merge:U2", "pre", pre.clone(), Some("invalid_row_key")),
+            ("merge:", "status", merge.clone(), Some("invalid_row_key")),
+            (
+                "merge:U2:x",
+                "status",
+                merge.clone(),
+                Some("invalid_row_key"),
+            ),
+        ] {
+            let body = entry_body(json!({ "row_key": row_key, "slot": slot, "content": content }));
+            let h = ok_harness();
+            let (status, resp) = h
+                .call("POST", ENTRIES, &headers_as("manager"), Some(&body))
+                .await;
+            match want {
+                None => {
+                    assert_eq!(status, StatusCode::CREATED, "{row_key} {content}");
+                    assert_eq!(resp["row_key"], json!(row_key));
+                    assert_eq!(resp["content"], content);
+                    assert_eq!(h.calls().len(), 1);
+                }
+                Some(code) => {
+                    assert_eq!(status, StatusCode::BAD_REQUEST, "{row_key} {content}");
+                    assert_eq!(resp, json!({ "error": code }));
+                    assert!(h.calls().is_empty());
+                }
             }
         }
     }
