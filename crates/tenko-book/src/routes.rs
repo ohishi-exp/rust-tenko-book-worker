@@ -22,7 +22,8 @@
 //! - `GET /api/tenko-book/tenko-locations?tenko_record_id=…` — その点呼の場所の登録の履歴 (新しい順)
 //! - `POST /api/tenko-book/entries` body `{work_date, row_key, slot, entry_key, content, reason, previous_label,
 //!   changed_by_name}` — 点呼簿の行の欄に手で書き足す (1 行足すだけ。`content: null` は手書きを消す。形は
-//!   `entry::check_content`)。201 で足した行
+//!   `entry::check_content`)。営業所の表の行 (伝達事項 `notice:`・手で足した行 `added-row:`・`added:`) は鍵の形と欄を
+//!   `entry::check_row_key` が検める (違えば 400 `invalid_row_key`)。201 で足した行
 //! - `GET /api/tenko-book/entries?date=YYYY-MM-DD&row_key=…&slot=…&entry_key=…` — その欄の手書きの履歴 (新しい順)
 //!
 //! 対応表・手で借りる点呼・場所の登録・手書きの書き込みは role が admin か manager のときだけ (それ以外 403)。
@@ -48,7 +49,7 @@ use uuid::Uuid;
 
 use crate::auth::require_auth_user;
 use crate::book::{self, is_source, jst_day_range, location_plan, Source};
-use crate::entry::{check_content, EntrySlot};
+use crate::entry::{check_content, check_row_key, EntrySlot};
 use crate::ichiban::{self, IchibanApi};
 use crate::pg::{NewEntry, NewLocation, NewTenkoLink, Store};
 use crate::vehicle_book::{self, LinkKind};
@@ -540,6 +541,7 @@ struct EntryBody {
 fn new_entry(b: EntryBody, user: &AuthUser) -> Result<NewEntry, &'static str> {
     let row_key = non_empty(&b.row_key).ok_or("invalid_row_key")?;
     let slot = EntrySlot::parse(&b.slot).ok_or("invalid_slot")?;
+    check_row_key(&row_key, slot)?;
     let entry_key = b.entry_key.trim().to_owned();
     let content = check_content(slot, &entry_key, b.content)?;
     let (reason, changed_by_name) = who(&b.reason, &b.changed_by_name)?;
@@ -2073,6 +2075,40 @@ mod tests {
     async fn post_entry_reason_is_optional() {
         for (body, want) in reason_variants(&entry_body(json!({}))) {
             assert_saved_reason(ENTRIES, &body, StatusCode::CREATED, want).await;
+        }
+    }
+
+    /// 営業所の表の行 (伝達事項・手で足した行の定義・その行の欄) は鍵の形と欄を検める
+    #[tokio::test]
+    async fn post_entry_checks_office_row_keys() {
+        const O: &str = "00000000-0000-0000-0000-00000000000a";
+        const U: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
+        let text = json!({ "text": "凍結注意" });
+        let pre = json!({ "time": "07:00" });
+        for (row_key, slot, content, ok) in [
+            (format!("notice:{O}"), "status", &text, true),
+            (format!("added-row:{O}:{U}"), "status", &text, true),
+            (format!("added:{O}:{U}"), "pre", &pre, true),
+            (format!("notice:{O}"), "pre", &pre, false),
+            (format!("notice:{O}:{U}"), "status", &text, false),
+            (format!("added-row:{O}:{U}"), "pre", &pre, false),
+            (format!("added-row:{O}"), "status", &text, false),
+            (format!("added:{O}:x"), "pre", &pre, false),
+        ] {
+            let body = entry_body(json!({ "row_key": row_key, "slot": slot, "content": content }));
+            let h = ok_harness();
+            let (status, resp) = h
+                .call("POST", ENTRIES, &headers_as("admin"), Some(&body))
+                .await;
+            if ok {
+                assert_eq!(status, StatusCode::CREATED, "{row_key} {slot}");
+                assert_eq!(resp["row_key"], json!(row_key));
+                assert_eq!(h.calls().len(), 1);
+            } else {
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{row_key} {slot}");
+                assert_eq!(resp, json!({ "error": "invalid_row_key" }));
+                assert!(h.calls().is_empty());
+            }
         }
     }
 

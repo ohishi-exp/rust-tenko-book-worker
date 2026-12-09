@@ -5,12 +5,16 @@
 //!   1 行に複数書ける (ほかの欄の entry_key は空)
 //! - 効くのは (row_key, slot, entry_key) ごとの最新の行 ([`latest`])。content が NULL の行は手書きを消す
 //! - content の形は [`check_content`] が検める (違えば 400)
+//! - 営業所の表の行 ([`check_row_key`] が鍵の形を検める): 本日の伝達事項 = `notice:<office_id>` の status /
+//!   手で足した車両の行の定義 = `added-row:<office_id>:<uuid>` の status (`{text: 車番}`。消す = NULL) /
+//!   その行の欄 = `added:<office_id>:<uuid>`。uuid は画面が振る。どちらもハイフン付き小文字の UUID
 
 use std::collections::HashMap;
 
 use chrono::{DateTime, NaiveTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use uuid::Uuid;
 
 /// 欄 (tenko_book_entries.slot)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -44,6 +48,44 @@ impl EntrySlot {
             Self::Mid => "mid",
             Self::Post => "post",
         }
+    }
+}
+
+/// 伝達事項の行の鍵の接頭辞 (`notice:<office_id>`)
+pub const NOTICE_PREFIX: &str = "notice:";
+/// 手で足した行の定義の鍵の接頭辞 (`added-row:<office_id>:<uuid>`)
+pub const ADDED_ROW_PREFIX: &str = "added-row:";
+/// 手で足した行の欄の鍵の接頭辞 (`added:<office_id>:<uuid>`)
+pub const ADDED_PREFIX: &str = "added:";
+
+/// ハイフン付き小文字の UUID 1 つ (`Uuid` の表示と同じ形。営業所の id と突き合わせるため、ほかの書き方は通さない)
+fn is_uuid(s: &str) -> bool {
+    Uuid::try_parse(s).is_ok_and(|u| u.to_string() == s)
+}
+
+/// `<UUID>:<UUID>`
+fn is_uuid_pair(s: &str) -> bool {
+    s.split_once(':')
+        .is_some_and(|(a, b)| is_uuid(a) && is_uuid(b))
+}
+
+/// 営業所の表の行の鍵 (`notice:`・`added-row:`・`added:` で始まるもの) の形と欄を確かめる (違えば "invalid_row_key")。
+/// `notice:<UUID>` と `added-row:<UUID>:<UUID>` は status だけ、`added:<UUID>:<UUID>` はどの欄でも。
+/// それ以外の鍵 (運行NO・`vehicle:`・`ichiban:`) は検めない
+pub fn check_row_key(row_key: &str, slot: EntrySlot) -> Result<(), &'static str> {
+    let ok = if let Some(rest) = row_key.strip_prefix(NOTICE_PREFIX) {
+        slot == EntrySlot::Status && is_uuid(rest)
+    } else if let Some(rest) = row_key.strip_prefix(ADDED_ROW_PREFIX) {
+        slot == EntrySlot::Status && is_uuid_pair(rest)
+    } else if let Some(rest) = row_key.strip_prefix(ADDED_PREFIX) {
+        is_uuid_pair(rest)
+    } else {
+        true
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err("invalid_row_key")
     }
 }
 
@@ -289,6 +331,43 @@ mod tests {
         for slot in [Crew, Status, Pre, Post] {
             assert_eq!(check_content(slot, "k", None), Err("invalid_entry_key"));
         }
+    }
+
+    #[test]
+    fn row_key_of_office_rows_is_checked() {
+        use EntrySlot::*;
+        const O: &str = "00000000-0000-0000-0000-00000000000a";
+        const U: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
+        let notice = format!("notice:{O}");
+        let def = format!("added-row:{O}:{U}");
+        let added = format!("added:{O}:{U}");
+        assert_eq!(check_row_key(&notice, Status), Ok(()));
+        assert_eq!(check_row_key(&def, Status), Ok(()));
+        for slot in [Crew, Status, Pre, Mid, Post] {
+            assert_eq!(check_row_key(&added, slot), Ok(()));
+        }
+        // 今の鍵は検めない
+        for key in ["U1", "vehicle:7", "ichiban:7:109", "notice", "added-rows:x"] {
+            assert_eq!(check_row_key(key, Pre), Ok(()), "{key}");
+        }
+        let bad = |key: &str, slot| {
+            assert_eq!(check_row_key(key, slot), Err("invalid_row_key"), "{key}");
+        };
+        // 欄違い
+        bad(&notice, Pre);
+        bad(&def, Crew);
+        // UUID でない・書き方違い・個数違い
+        bad("notice:", Status);
+        bad("notice:x", Status);
+        bad(&format!("notice:{}", O.to_uppercase()), Status);
+        bad(&format!("notice:{}", O.replace('-', "")), Status);
+        bad(&format!("notice:{O}:{U}"), Status);
+        bad(&format!("added-row:{O}"), Status);
+        bad(&format!("added-row:{O}:{U}:{U}"), Status);
+        bad(&format!("added-row:{O}:x"), Status);
+        bad(&format!("added:{O}"), Pre);
+        bad(&format!("added:x:{U}"), Pre);
+        bad(&format!("added:{O}:{U}:"), Mid);
     }
 
     fn entry(row: &str, slot: EntrySlot, key: &str, c: Option<Value>, at: &str) -> BookEntry {

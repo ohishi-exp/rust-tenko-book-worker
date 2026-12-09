@@ -22,6 +22,9 @@
 //! - 手書き ([`BookEntry`]、migration 236 `tenko_book_entries`): 行ごとの `row_key` (デジタコの行 = 運行NO /
 //!   一番星だけの行 = `ichiban:<vehicle_cd>:<driver_cd>` / 車両の行 = `vehicle:<vehicle_cd>`) で結び、効いている手書きを
 //!   `entries` に付ける ([`apply_entries`])。自動の値は消さずにそのまま返す (画面が手書きを優先して出す)
+//! - 営業所ごとの手書き (同じ表・同じ [`apply_entries`]): 本日の伝達事項 (`notice:<office_id>` の status → `notice`) と、
+//!   手で足した車両の行 (`added-row:<office_id>:<uuid>` の status が定義 = 車番。欄は `added:<office_id>:<uuid>` →
+//!   `added_rows`)。どちらもその日の手書きなので翌日には出ない。定義の最新が NULL なら消した行として出さない
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -35,7 +38,9 @@ use crate::book::{
     mapping, op_end, op_start, sorted_offices, tenko, to_trip, ByEmployee, DbBook, DtakoOp,
     Ichiban, IchibanStatus, Row, Slot, TenkoRec, Trip, Unassigned, SOURCE_DTAKO_OFFICE,
 };
-use crate::entry::{latest, BookEntry, RowEntries};
+use crate::entry::{
+    latest, BookEntry, EntryValue, RowEntries, ADDED_PREFIX, ADDED_ROW_PREFIX, NOTICE_PREFIX,
+};
 
 /// 運行を拾う幅 (日): 始業が date の この日数前の 00:00 以降の運行だけを見る
 pub const RUNNING_DAYS: u64 = 14;
@@ -215,6 +220,19 @@ pub struct VehicleRow {
     pub entries: RowEntries,
 }
 
+/// 営業所の表に手で足した車両の行 (その日だけ)
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AddedRow {
+    /// 欄の手書きの鍵 `added:<office_id>:<uuid>`
+    pub row_key: String,
+    /// 定義 (`added-row:<office_id>:<uuid>` の status) の text = 車番
+    pub vehicle_label: String,
+    /// 定義の手書き (履歴を引く・消すときの元)
+    pub definition: EntryValue,
+    /// この行の欄の手書き
+    pub entries: RowEntries,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct OfficeVehicles {
     pub office_id: Uuid,
@@ -222,6 +240,11 @@ pub struct OfficeVehicles {
     pub company_name: Option<String>,
     /// vehicle_cd 順
     pub vehicles: Vec<VehicleRow>,
+    /// 本日の伝達事項 (`notice:<office_id>` の status。無ければ出さない)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice: Option<EntryValue>,
+    /// 手で足した車両の行 (定義の created_at → row_key 順)
+    pub added_rows: Vec<AddedRow>,
 }
 
 /// 車両の点呼簿で所属未確定の理由
@@ -400,6 +423,8 @@ pub fn build(date: NaiveDate, db: &DbVehicleBook, ichiban: Option<&Ichiban>) -> 
                     entries: RowEntries::default(),
                 })
                 .collect(),
+            notice: None,
+            added_rows: vec![],
         })
         .collect();
     apply_links(&mut offices, &db.links, &db.book.records);
@@ -540,11 +565,42 @@ pub fn apply_links(offices: &mut [OfficeVehicles], links: &[TenkoLink], records:
     }
 }
 
-/// 行に `row_key` を付け、その行の効いている手書きを `entries` に付ける (車両の行と、その中の乗務員の行)
+/// 行に `row_key` を付け、その行の効いている手書きを `entries` に付ける (車両の行と、その中の乗務員の行)。
+/// 営業所ごとに伝達事項 (`notice`) と手で足した車両の行 (`added_rows`) も付ける
 pub fn apply_entries(offices: &mut [OfficeVehicles], entries: &[BookEntry]) {
     // 同じ運行NO の行 (2 人乗務) は同じ手書きを見るので、取り出さずに写す
     let rows = latest(entries);
     let take = |key: &str| rows.get(key).cloned().unwrap_or_default();
+    for o in offices.iter_mut() {
+        let id = o.office_id;
+        o.notice = rows
+            .get(&format!("{NOTICE_PREFIX}{id}"))
+            .and_then(|r| r.status.clone());
+        let def_prefix = format!("{ADDED_ROW_PREFIX}{id}:");
+        let mut added: Vec<AddedRow> = rows
+            .iter()
+            .filter_map(|(key, r)| {
+                let uuid = key.strip_prefix(&def_prefix)?;
+                let definition = r.status.clone()?;
+                let row_key = format!("{ADDED_PREFIX}{id}:{uuid}");
+                Some(AddedRow {
+                    vehicle_label: definition
+                        .content
+                        .get("text")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    entries: take(&row_key),
+                    row_key,
+                    definition,
+                })
+            })
+            .collect();
+        added.sort_by(|a, b| {
+            (a.definition.created_at, &a.row_key).cmp(&(b.definition.created_at, &b.row_key))
+        });
+        o.added_rows = added;
+    }
     for v in offices.iter_mut().flat_map(|o| o.vehicles.iter_mut()) {
         v.row_key = format!("vehicle:{}", v.vehicle_cd);
         v.entries = take(&v.row_key);
@@ -1649,5 +1705,177 @@ mod tests {
         offices[0].vehicles[2].crews[1].row.driver_cd = None;
         apply_entries(&mut offices, &[]);
         assert_eq!(offices[0].vehicles[2].crews[1].row_key, "ichiban:7:");
+    }
+
+    /// 営業所ごとの手書き: 伝達事項 (`notice:`) と手で足した車両の行 (`added-row:` の定義 + `added:` の欄)
+    #[test]
+    fn office_notice_and_added_rows() {
+        use crate::entry::EntrySlot::{self, *};
+        let office = |n: u128, cd: &str| OfficeVehicles {
+            office_id: id(n),
+            office_name: format!("営業所{n}"),
+            company_name: None,
+            vehicles: vec![VehicleRow {
+                vehicle_cd: cd.into(),
+                vehicle_name: String::new(),
+                operated: false,
+                crews: vec![],
+                row_key: String::new(),
+                entries: RowEntries::default(),
+            }],
+            notice: None,
+            added_rows: vec![],
+        };
+        let mut offices = vec![office(1, "5"), office(2, "6")];
+        let (a, b) = (id(1), id(2));
+        let (u1, u2, u3, u4) = (id(11), id(12), id(13), id(14));
+        let e = |row: String, slot: EntrySlot, c: Option<Value>, t: &str| BookEntry {
+            row_key: row,
+            slot,
+            entry_key: String::new(),
+            content: c,
+            reason: "電話".into(),
+            changed_by_name: "管理者甲".into(),
+            created_at: at(t),
+        };
+        let text = |s: &str| Some(json!({ "text": s }));
+        let entries = vec![
+            e(
+                format!("notice:{a}"),
+                Status,
+                text("凍結注意"),
+                "2026-12-08T00:00:00Z",
+            ),
+            e(
+                format!("notice:{a}"),
+                Status,
+                text("路面凍結"),
+                "2026-12-08T01:00:00Z",
+            ),
+            // B の伝達事項は消した
+            e(
+                format!("notice:{b}"),
+                Status,
+                text("x"),
+                "2026-12-08T00:00:00Z",
+            ),
+            e(format!("notice:{b}"), Status, None, "2026-12-08T01:00:00Z"),
+            // A に足した行: u2 → u1 (定義の時刻順。同じ時刻は row_key 順で u3 が u2 の後)
+            e(
+                format!("added-row:{a}:{u1}"),
+                Status,
+                text("釧路 100 あ 1"),
+                "2026-12-08T03:00:00Z",
+            ),
+            e(
+                format!("added-row:{a}:{u2}"),
+                Status,
+                text("札幌 200 い 2"),
+                "2026-12-08T02:00:00Z",
+            ),
+            e(
+                format!("added-row:{a}:{u3}"),
+                Status,
+                text("帯広 300 う 3"),
+                "2026-12-08T02:00:00Z",
+            ),
+            // 消した行は出ない (欄が残っていても)
+            e(
+                format!("added-row:{a}:{u4}"),
+                Status,
+                text("消"),
+                "2026-12-08T01:00:00Z",
+            ),
+            e(
+                format!("added-row:{a}:{u4}"),
+                Status,
+                None,
+                "2026-12-08T02:00:00Z",
+            ),
+            e(
+                format!("added:{a}:{u4}"),
+                Crew,
+                Some(json!({ "name": "乙" })),
+                "2026-12-08T01:00:00Z",
+            ),
+            // 足した行の欄
+            e(
+                format!("added:{a}:{u1}"),
+                Crew,
+                Some(json!({ "name": "佐藤" })),
+                "2026-12-08T03:00:00Z",
+            ),
+            e(
+                format!("added:{a}:{u1}"),
+                Pre,
+                Some(json!({ "time": "07:00" })),
+                "2026-12-08T03:00:00Z",
+            ),
+            // 車両の行の手書きは今どおり
+            e(
+                "vehicle:5".into(),
+                Status,
+                text("車検"),
+                "2026-12-08T00:00:00Z",
+            ),
+        ];
+        apply_entries(&mut offices, &entries);
+        let (oa, ob) = (&offices[0], &offices[1]);
+        assert_eq!(
+            oa.notice.as_ref().unwrap().content,
+            json!({ "text": "路面凍結" })
+        );
+        assert!(ob.notice.is_none() && ob.added_rows.is_empty());
+        let labels: Vec<_> = oa
+            .added_rows
+            .iter()
+            .map(|r| r.vehicle_label.as_str())
+            .collect();
+        assert_eq!(labels, ["札幌 200 い 2", "帯広 300 う 3", "釧路 100 あ 1"]);
+        let r1 = &oa.added_rows[2];
+        assert_eq!(r1.row_key, format!("added:{a}:{u1}"));
+        assert_eq!(r1.definition.content, json!({ "text": "釧路 100 あ 1" }));
+        assert_eq!(
+            r1.entries.crew.as_ref().unwrap().content,
+            json!({ "name": "佐藤" })
+        );
+        assert_eq!(
+            r1.entries.pre.as_ref().unwrap().content,
+            json!({ "time": "07:00" })
+        );
+        assert_eq!(oa.added_rows[0].entries, RowEntries::default());
+        assert_eq!(
+            oa.vehicles[0].entries.status.as_ref().unwrap().content,
+            json!({ "text": "車検" })
+        );
+        assert_eq!(ob.vehicles[0].entries, RowEntries::default());
+        // 応答の形: notice は無ければ出さず、added_rows は空でも配列
+        let ja = serde_json::to_value(oa).unwrap();
+        assert_eq!(ja["notice"]["content"]["text"], "路面凍結");
+        assert_eq!(ja["added_rows"][2]["vehicle_label"], "釧路 100 あ 1");
+        assert_eq!(
+            ja["added_rows"][2]["definition"]["changed_by_name"],
+            "管理者甲"
+        );
+        assert_eq!(
+            ja["added_rows"][2]["entries"]["crew"]["content"]["name"],
+            "佐藤"
+        );
+        let jb = serde_json::to_value(ob).unwrap();
+        assert!(jb.get("notice").is_none());
+        assert_eq!(jb["added_rows"], json!([]));
+
+        // 定義の content に text が無くても (検査を通らない形) 落ちずに空の車番
+        apply_entries(
+            &mut offices,
+            &[e(
+                format!("added-row:{b}:{u1}"),
+                Status,
+                Some(json!({})),
+                "2026-12-08T00:00:00Z",
+            )],
+        );
+        assert_eq!(offices[1].added_rows[0].vehicle_label, "");
+        assert!(offices[0].notice.is_none() && offices[0].added_rows.is_empty());
     }
 }

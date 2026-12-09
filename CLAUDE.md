@@ -5,7 +5,8 @@
 口は health・me・点呼簿 (`/book`)・車両の点呼簿 (`/vehicle-book`、1 行 = 車両)・営業所の対応表 (`/office-sources`、migration 231 `tenko_office_sources`)・
 点呼を手で借りる (`/tenko-links`、migration 234 `tenko_book_tenko_links`。追記だけ・その日の (運行NO, 乗務員, 欄) ごとの最新が `/vehicle-book` に効く)・
 過去の点呼の場所の登録 (`/tenko-locations`・`/tenko-locations/bulk`、migration 235 `tenko_record_locations`。追記だけ・点呼ごとの最新が点呼の `location` に効く)・
-手書き (`/entries`、migration 236 `tenko_book_entries`。追記だけ・(日, row_key, 欄, 鍵) ごとの最新が `/vehicle-book` の `entries` に効く)。
+手書き (`/entries`、migration 236 `tenko_book_entries`。追記だけ・(日, row_key, 欄, 鍵) ごとの最新が `/vehicle-book` の `entries` に効く。
+営業所の本日の伝達事項 `notice:<office_id>` と手で足した車両の行 `added-row:`/`added:<office_id>:<uuid>` も同じ表で、営業所の `notice`・`added_rows` に効く)。
 直下 = Worker (wasm 専用、`src/lib.rs`・`src/db.rs`・一番星の binding `src/bindings.rs`)、`crates/tenko-book/` = 口 (`routes.rs`)・
 認可 (`auth.rs`)・点呼簿の組み立て (`book.rs`・`vehicle_book.rs`、純関数)・手書きの検査と組み立て (`entry.rs`、純関数)・一番星の応答の解釈 (`ichiban.rs`)・SQL (`pg.rs`)。
 
@@ -17,7 +18,7 @@ cargo clippy --locked --target wasm32-unknown-unknown --release -- -D warnings
 worker-build --release && npx wrangler@4.144.0 deploy --dry-run
 ```
 **Rust のテストはローカルで走らせない (遅いため禁止。CI に任せる)。** CI は `cargo llvm-cov -p tenko-book` で
-lib の本数 (いま 63) を固定し、`coverage_100.toml` の 100% gate を通す。テストを足したら ci.yml の本数も上げる。
+lib の本数 (いま 66) を固定し、`coverage_100.toml` の 100% gate を通す。テストを足したら ci.yml の本数も上げる。
 実 DB のテストを足すときは `scripts/fetch-migrations.sh` (版は `scripts/ALC_MIGRATIONS_REV`) と postgres の service を CI に戻す。
 
 ## 規範
