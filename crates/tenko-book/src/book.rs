@@ -231,6 +231,8 @@ pub struct Row {
     pub pre: Option<Tenko>,
     pub post: Option<Tenko>,
     pub normal: Option<Tenko>,
+    /// pre・post に選ばれなかった点呼 (2 件目以降の乗務前・乗務後と、区別なしの全部)。時刻順
+    pub others: Vec<Tenko>,
     pub garage_out_at: Option<DateTime<Utc>>,
     pub garage_in_at: Option<DateTime<Utc>>,
     pub trips: Vec<Trip>,
@@ -309,16 +311,61 @@ fn tenko(r: &TenkoRec) -> Tenko {
     }
 }
 
-/// 種別ごとの最新 1 件 (recorded_at が同じなら先に来たもの)
-fn latest(records: &[&TenkoRec], tenko_type: &str) -> Option<Tenko> {
-    records
+/// 行に載せる点呼
+struct Picked {
+    pre: Option<Tenko>,
+    post: Option<Tenko>,
+    normal: Option<Tenko>,
+    others: Vec<Tenko>,
+}
+
+/// デジタコの時刻 (中身は JST の壁時計で、末尾 Z が付いているだけ) を本物の UTC に直す
+fn dtako_wall_to_utc(t: DateTime<Utc>) -> DateTime<Utc> {
+    t - Duration::hours(9)
+}
+
+/// 行に載せる点呼を選ぶ。`end` は終業 (帰庫。本物の UTC に直したもの)。どれも同じ時刻なら先に来たもの。
+/// - post: 終業が分かれば、終業以後に記録された点呼のうち最も早い 1 件 (種別は問わない)。
+///   分からなければ乗務後のうち最も早い 1 件
+/// - pre: 乗務前のうち最も早い 1 件 (post に選んだ記録は使わない)
+/// - normal: 区別なしの最新 1 件 (others にも載る)
+/// - others: pre・post に選ばれなかった全部。時刻順 (同じ時刻なら来た順)
+///
+/// 種別が乗務前・乗務後・区別なしのどれでもない記録は載せない
+fn pick(records: &[&TenkoRec], end: Option<DateTime<Utc>>) -> Picked {
+    let mut sorted: Vec<&TenkoRec> = records
         .iter()
-        .filter(|r| r.tenko_type == tenko_type)
-        .fold(None::<&TenkoRec>, |best, r| match best {
-            Some(b) if b.recorded_at >= r.recorded_at => Some(b),
-            _ => Some(r),
-        })
-        .map(tenko)
+        .copied()
+        .filter(|r| [TYPE_PRE, TYPE_POST, TYPE_NORMAL].contains(&r.tenko_type.as_str()))
+        .collect();
+    // 安定な並べ替え (同じ時刻は来た順のまま)。以下「最初に当たるもの」= 最も早い中で先に来たもの
+    sorted.sort_by_key(|r| r.recorded_at);
+    let post = match end {
+        Some(end) => sorted.iter().position(|r| r.recorded_at >= end),
+        None => sorted.iter().position(|r| r.tenko_type == TYPE_POST),
+    };
+    let pre = sorted
+        .iter()
+        .enumerate()
+        .position(|(i, r)| r.tenko_type == TYPE_PRE && Some(i) != post);
+    // 逆順で max_by_key (同値なら最後 = 正順で最初) を取ると、最も遅い中で先に来たもの
+    let normal = sorted
+        .iter()
+        .rev()
+        .filter(|r| r.tenko_type == TYPE_NORMAL)
+        .max_by_key(|r| r.recorded_at);
+    let at = |i: Option<usize>| i.map(|i| tenko(sorted[i]));
+    Picked {
+        pre: at(pre),
+        post: at(post),
+        normal: normal.map(|r| tenko(r)),
+        others: sorted
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| Some(*i) != pre && Some(*i) != post)
+            .map(|(_, r)| tenko(r))
+            .collect(),
+    }
 }
 
 /// driver_cd → 社員。削除されていない社員を先に (同じ driver_cd が複数なら入力の順で先のもの)
@@ -347,28 +394,37 @@ pub(crate) fn to_trip(t: &IchibanTrip) -> Trip {
     }
 }
 
-/// 乗務員 1 人の行。点呼は種別ごとの最新、出庫は最も早い・帰庫は最も遅い (garage が無ければ departure / return)
+/// 乗務員 1 人の行。出庫は最も早い・帰庫は最も遅い (garage が無ければ departure / return)。
+/// 点呼は [`pick`] (乗務前は最も早い・乗務後は帰庫以後で最も早い・残りは others)
 pub(crate) fn make_row(
     e: &Employee,
     recs: &[&TenkoRec],
     ops: &[&DtakoOp],
     trips: Vec<Trip>,
 ) -> Row {
+    let garage_in_at = ops
+        .iter()
+        .filter_map(|o| o.garage_in_at.or(o.return_at))
+        .max();
+    let Picked {
+        pre,
+        post,
+        normal,
+        others,
+    } = pick(recs, garage_in_at.map(dtako_wall_to_utc));
     Row {
         employee_id: e.id,
         name: e.name.clone(),
         driver_cd: e.driver_cd.clone(),
-        pre: latest(recs, TYPE_PRE),
-        post: latest(recs, TYPE_POST),
-        normal: latest(recs, TYPE_NORMAL),
+        pre,
+        post,
+        normal,
+        others,
         garage_out_at: ops
             .iter()
             .filter_map(|o| o.garage_out_at.or(o.departure_at))
             .min(),
-        garage_in_at: ops
-            .iter()
-            .filter_map(|o| o.garage_in_at.or(o.return_at))
-            .max(),
+        garage_in_at,
         trips,
     }
 }
@@ -636,7 +692,7 @@ mod tests {
     fn db() -> DbBook {
         DbBook {
             records: vec![
-                // 1: 乗務前が 2 件 (新しい方が残る。順が逆でも)・乗務後 1 件
+                // 1: 乗務前が 3 件 (最も早い方が pre、残りは others。順が逆でも)・乗務後 1 件
                 rec(1, "pre_operation", "2026-12-06T21:00:00Z", Some("管理者甲")),
                 rec(1, "pre_operation", "2026-12-06T22:00:00Z", None),
                 rec(1, "pre_operation", "2026-12-06T20:00:00Z", None),
@@ -836,14 +892,17 @@ mod tests {
         assert_eq!(names, ["A", "B", "C"]);
         assert!(book.offices[2].rows.is_empty());
 
-        // A: 佐藤 (1)。点呼は種別ごとの最新、出庫は最も早い・帰庫は最も遅い、運行の様子は 2 件
+        // A: 佐藤 (1)。乗務前は最も早い・乗務後は最も遅い (残りは others)、出庫は最も早い・帰庫は最も遅い、運行の様子は 2 件
         let a = &book.offices[0].rows;
         assert_eq!(a.len(), 1);
         let row = serde_json::to_value(&a[0]).unwrap();
         assert_eq!(row["name"], "佐藤");
         assert_eq!(row["driver_cd"], "101");
-        assert_eq!(row["pre"]["recorded_at"], "2026-12-06T22:00:00Z");
+        assert_eq!(row["pre"]["recorded_at"], "2026-12-06T20:00:00Z");
         assert_eq!(row["pre"]["manager_name"], Value::Null);
+        assert_eq!(row["others"][0]["manager_name"], "管理者甲");
+        assert_eq!(row["others"][1]["recorded_at"], "2026-12-06T22:00:00Z");
+        assert_eq!(row["others"].as_array().unwrap().len(), 2);
         assert_eq!(row["post"]["manager_name"], "管理者乙");
         assert_eq!(row["post"]["tenko_method"], "対面点呼");
         assert_eq!(row["post"]["alcohol_result"], "pass");
@@ -1013,5 +1072,139 @@ mod tests {
             }
         );
         assert!(book.offices.is_empty() && book.unassigned.is_empty());
+    }
+
+    /// 1 人分の点呼を make_row で選び、(pre, post, normal, others) の時刻で返す。`garage_in` は帰庫 (JST の壁時計)
+    fn picked(
+        recs: &[TenkoRec],
+        garage_in: Option<&str>,
+    ) -> (Option<String>, Option<String>, Option<String>, Vec<String>) {
+        let refs: Vec<&TenkoRec> = recs.iter().collect();
+        let ops = [op(1, None, [None, None, None, garage_in])];
+        let ops: Vec<&DtakoOp> = ops.iter().filter(|_| garage_in.is_some()).collect();
+        let row = make_row(&emp(1, "岸上", Some("101"), true), &refs, &ops, vec![]);
+        let t = |x: &Tenko| x.recorded_at.to_rfc3339();
+        (
+            row.pre.as_ref().map(t),
+            row.post.as_ref().map(t),
+            row.normal.as_ref().map(t),
+            row.others.iter().map(t).collect(),
+        )
+    }
+
+    #[test]
+    fn tenko_after_garage_in_is_post_whatever_its_type() {
+        // 岸上さんの形: 05:01 JST が本当の乗務前、13:56 JST (帰庫 13:40 JST の後) も乗務前で記録された。入力は新しい順
+        let recs = [
+            rec(1, "pre_operation", "2026-12-08T04:56:28Z", None),
+            rec(1, "pre_operation", "2026-12-07T20:01:39Z", None),
+        ];
+        // 帰庫は末尾 Z でも JST の壁時計 (= 04:40Z)
+        let (pre, post, normal, others) = picked(&recs, Some("2026-12-08T13:40:00Z"));
+        assert_eq!(pre.as_deref(), Some("2026-12-07T20:01:39+00:00"));
+        assert_eq!(post.as_deref(), Some("2026-12-08T04:56:28+00:00"));
+        assert_eq!(normal, None);
+        assert!(others.is_empty());
+
+        // 帰庫が分からなければ、乗務前の早い方が pre・遅い方は others (post は無し)
+        let (pre, post, _, others) = picked(&recs, None);
+        assert_eq!(pre.as_deref(), Some("2026-12-07T20:01:39+00:00"));
+        assert_eq!(post, None);
+        assert_eq!(others, ["2026-12-08T04:56:28+00:00"]);
+    }
+
+    #[test]
+    fn post_is_the_earliest_after_garage_in_or_the_earliest_post_operation() {
+        let recs = [
+            rec(1, "post_operation", "2026-12-08T09:00:00Z", None),
+            rec(1, "post_operation", "2026-12-08T04:00:00Z", None),
+            rec(1, "normal", "2026-12-08T06:00:00Z", None),
+        ];
+        // 帰庫が分からなければ乗務後のうち最も早い 1 件
+        let (pre, post, normal, others) = picked(&recs, None);
+        assert_eq!(pre, None);
+        assert_eq!(post.as_deref(), Some("2026-12-08T04:00:00+00:00"));
+        assert_eq!(normal.as_deref(), Some("2026-12-08T06:00:00+00:00"));
+        assert_eq!(
+            others,
+            ["2026-12-08T06:00:00+00:00", "2026-12-08T09:00:00+00:00"]
+        );
+
+        // 帰庫 14:30 JST (= 05:30Z) 以後で最も早いもの (区別なしでも)。帰庫より前の乗務後は others
+        let (_, post, _, others) = picked(&recs, Some("2026-12-08T14:30:00Z"));
+        assert_eq!(post.as_deref(), Some("2026-12-08T06:00:00+00:00"));
+        assert_eq!(
+            others,
+            ["2026-12-08T04:00:00+00:00", "2026-12-08T09:00:00+00:00"]
+        );
+
+        // 帰庫以後に点呼が無ければ post は無し
+        let (_, post, _, others) = picked(&recs, Some("2026-12-08T20:00:00Z"));
+        assert_eq!(post, None);
+        assert_eq!(others.len(), 3);
+    }
+
+    #[test]
+    fn normal_goes_to_others_and_latest_stays_in_normal() {
+        let (pre, post, normal, others) = picked(
+            &[
+                rec(1, "normal", "2026-12-08T03:00:00Z", None),
+                rec(1, "normal", "2026-12-08T01:00:00Z", None),
+                // 種別が分からない記録はどこにも載せない
+                rec(1, "unknown", "2026-12-08T02:00:00Z", None),
+            ],
+            None,
+        );
+        assert_eq!((pre, post), (None, None));
+        assert_eq!(normal.as_deref(), Some("2026-12-08T03:00:00+00:00"));
+        assert_eq!(
+            others,
+            ["2026-12-08T01:00:00+00:00", "2026-12-08T03:00:00+00:00"]
+        );
+    }
+
+    #[test]
+    fn others_are_in_time_order_and_ties_keep_input_order() {
+        let recs = [
+            rec(1, "normal", "2026-12-08T10:00:00Z", Some("区別なし先")),
+            rec(1, "post_operation", "2026-12-08T05:00:00Z", None),
+            // 帰庫 (09:00Z) と同じ時刻の点呼が 2 件: 先に来た方が post、後の方は others
+            rec(1, "post_operation", "2026-12-08T09:00:00Z", Some("先")),
+            rec(1, "normal", "2026-12-08T09:00:00Z", Some("後")),
+            rec(1, "pre_operation", "2026-12-08T02:00:00Z", None),
+            rec(1, "pre_operation", "2026-12-07T21:00:00Z", None),
+            rec(1, "normal", "2026-12-07T23:00:00Z", None),
+            // 区別なしの最新が同じ時刻で 2 件: 先に来た方が normal
+            rec(1, "normal", "2026-12-08T10:00:00Z", Some("区別なし後")),
+        ];
+        let refs: Vec<&TenkoRec> = recs.iter().collect();
+        let ops = [op(
+            1,
+            None,
+            [None, None, None, Some("2026-12-08T18:00:00Z")],
+        )];
+        let ops: Vec<&DtakoOp> = ops.iter().collect();
+        let row = make_row(&emp(1, "岸上", None, true), &refs, &ops, vec![]);
+        assert_eq!(row.pre.unwrap().recorded_at, at("2026-12-07T21:00:00Z"));
+        assert_eq!(row.post.unwrap().manager_name.as_deref(), Some("先"));
+        let normal = row.normal.unwrap();
+        assert_eq!(normal.recorded_at, at("2026-12-08T10:00:00Z"));
+        assert_eq!(normal.manager_name.as_deref(), Some("区別なし先"));
+        let others: Vec<_> = row
+            .others
+            .iter()
+            .map(|t| (t.recorded_at.to_rfc3339(), t.manager_name.as_deref()))
+            .collect();
+        assert_eq!(
+            others,
+            [
+                ("2026-12-07T23:00:00+00:00".to_owned(), None),
+                ("2026-12-08T02:00:00+00:00".to_owned(), None),
+                ("2026-12-08T05:00:00+00:00".to_owned(), None),
+                ("2026-12-08T09:00:00+00:00".to_owned(), Some("後")),
+                ("2026-12-08T10:00:00+00:00".to_owned(), Some("区別なし先")),
+                ("2026-12-08T10:00:00+00:00".to_owned(), Some("区別なし後")),
+            ]
+        );
     }
 }
