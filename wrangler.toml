@@ -51,7 +51,8 @@ service = "ichibanboshi-ichiban"
 # - "0 22 * * *" 毎朝の点呼簿のメール (crates/tenko-book の morning_mail)。毎日 22:00 UTC = 07:00 日本時間に、昨日の点呼簿を送る
 # triggers は env に継承されるので、env.staging / env.local では crons = [] で止める (scripts/check-exposure.sh が検査する)
 [triggers]
-crons = ["0 22 * * *"]
+# - 一時: "0 0 * * *" (00:00 UTC = 09:00 日本時間) で毎朝のメールの流れを本番で 1 回試す。試し終えたら外す (src/lib.rs の TEMP_TEST_CRON と一緒に)
+crons = ["0 22 * * *", "0 0 * * *"]
 
 # 毎朝の点呼簿のメールの送信 (Cloudflare Email Sending。src/mail.rs)。destination_address は書かない
 # (書くと 1 人にしか送れない。ippoan/alc-tenko-worker の点呼の異常のメールと同じ)。
