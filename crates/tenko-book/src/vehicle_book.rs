@@ -8,7 +8,8 @@
 //!   (`office_cd`) を対応表 (`dtako_office`) で点呼の営業所に変換したもの。対応表に無い車両はどこにも載せず、
 //!   件数だけ `unplaced_vehicle_count` に出す
 //! - その日に掛かる運行 ([`runs_on`]。始業〜終業がその日に少しでも重なる。何日もかかる運行は途中の日にも出る) を
-//!   車両ごとに集め、運行 1 件を 1 行にする (`source: "dtako"`。並びは出庫の早い順)。点呼は乗務員で結ぶ
+//!   車両ごとに集め、運行 1 件を 1 行にする (`source: "dtako"`。並びは出庫の早い順)。点呼は乗務員で結ぶ。
+//!   空の運行 ([`crate::book::is_tiny`]。5 分未満かつ 1 km 未満) は無かったものとし、件数だけ `ignored_operation_count` に出す
 //! - 一番星の運転日報明細は **車輌C ([`ichiban_vehicle_code`]) と運転手C (= driver_cd) の両方**で行に結ぶ。
 //!   同じ車両の同じ乗務員のデジタコの行があれば、そのうち最初の行に付ける。無ければ (車両・乗務員) ごとに 1 行を足す
 //!   (`source: "ichiban"`。出庫・帰庫は無く `operations` は空。まだカードを読み取っていない運行。並びは最後)
@@ -227,6 +228,8 @@ pub struct VehicleBook {
     pub unassigned: Vec<Unassigned<VehicleReason>>,
     /// 直近の運行の営業所が対応表に無いため、どの営業所にも載せなかった車両の数
     pub unplaced_vehicle_count: usize,
+    /// その日に掛かる運行のうち、空の運行 ([`crate::book::is_tiny`]) として除いた件数
+    pub ignored_operation_count: usize,
     pub ichiban: IchibanStatus,
 }
 
@@ -240,6 +243,7 @@ pub fn build(date: NaiveDate, db: &DbVehicleBook, ichiban: Option<&Ichiban>) -> 
         by_driver_cd,
         records,
         ops,
+        ignored,
     } = ByEmployee::new(&db.book, |o| runs_on(o, date));
     let mapping = mapping(&db.book.sources);
 
@@ -429,6 +433,7 @@ pub fn build(date: NaiveDate, db: &DbVehicleBook, ichiban: Option<&Ichiban>) -> 
         offices,
         unassigned,
         unplaced_vehicle_count,
+        ignored_operation_count: ignored,
         ichiban: IchibanStatus::of(ichiban),
     }
 }
@@ -574,6 +579,7 @@ mod tests {
             return_at: None,
             garage_out_at: out.map(at),
             garage_in_at: None,
+            total_distance: None,
         }
     }
 
@@ -1367,5 +1373,107 @@ mod tests {
         assert_eq!(ids(&a.row.others), [id(13)]);
         assert!(b.row.pre.is_none() && b.pre_link.is_none());
         assert_eq!(b.row.post.as_ref().map(|t| t.id), Some(id(12)));
+    }
+
+    #[test]
+    fn tiny_operations_are_not_rows() {
+        let with_km = |o: DtakoOp, km: Option<f64>| DtakoOp {
+            total_distance: km,
+            ..o
+        };
+        let db = multi_day_db(
+            vec![
+                // 佐藤: 04:18 → 16:49 の運行と、帰庫の直後の 39 秒・0 km の運行 (行にしない)
+                with_km(
+                    run(
+                        1,
+                        501,
+                        Some("2026-12-07T04:18:39Z"),
+                        Some("2026-12-07T16:49:30Z"),
+                    ),
+                    Some(250.0),
+                ),
+                with_km(
+                    run(
+                        1,
+                        501,
+                        Some("2026-12-07T16:50:47Z"),
+                        Some("2026-12-07T16:51:26Z"),
+                    ),
+                    Some(0.0),
+                ),
+                // 距離が無い 1 分の運行も除く
+                run(
+                    1,
+                    501,
+                    Some("2026-12-07T17:30:00Z"),
+                    Some("2026-12-07T17:31:00Z"),
+                ),
+                // 田中: 4 分でも 3 km 走った運行・6 分で 0 km の運行は行にする
+                with_km(
+                    run(
+                        4,
+                        503,
+                        Some("2026-12-07T08:00:00Z"),
+                        Some("2026-12-07T08:04:00Z"),
+                    ),
+                    Some(3.0),
+                ),
+                with_km(
+                    run(
+                        4,
+                        503,
+                        Some("2026-12-07T09:00:00Z"),
+                        Some("2026-12-07T09:06:00Z"),
+                    ),
+                    Some(0.0),
+                ),
+            ],
+            // 佐藤の乗務後は 16:55 (JST)。除いた運行の帰庫 (17:31) の後ではなく、本当の運行の乗務後
+            vec![rec(1, "post_operation", "2026-12-07T07:55:00Z")],
+        );
+        let book = build(d(2026, 12, 7), &db, None);
+        assert_eq!(book.ignored_operation_count, 2);
+        let v = &book.offices[0].vehicles;
+        let units: Vec<Vec<&str>> = v
+            .iter()
+            .map(|v| {
+                v.crews
+                    .iter()
+                    .flat_map(|c| c.operations.iter().map(|o| o.unko_no.as_str()))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            units,
+            [
+                vec!["U1-2026-12-07T04:18:39Z"],
+                vec!["U4-2026-12-07T08:00:00Z", "U4-2026-12-07T09:00:00Z"]
+            ]
+        );
+        let crew = &v[0].crews[0];
+        assert_eq!(crew.row.garage_in_at, Some(at("2026-12-07T16:49:30Z")));
+        assert_eq!(
+            crew.row.post.as_ref().map(|t| t.recorded_at),
+            Some(at("2026-12-07T07:55:00Z"))
+        );
+        assert!(book.unassigned.is_empty());
+        let json = serde_json::to_value(&book).unwrap();
+        assert_eq!(json["ignored_operation_count"], 2);
+
+        // 空の運行だけの日: 車両は運行なし、乗務員は所属未確定にも出ない
+        let db = multi_day_db(
+            vec![run(
+                1,
+                501,
+                Some("2026-12-07T16:50:47Z"),
+                Some("2026-12-07T16:51:26Z"),
+            )],
+            vec![],
+        );
+        let book = build(d(2026, 12, 7), &db, None);
+        assert_eq!(book.ignored_operation_count, 1);
+        assert!(book.offices[0].vehicles.iter().all(|v| !v.operated));
+        assert!(book.unassigned.is_empty());
     }
 }
