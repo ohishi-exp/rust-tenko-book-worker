@@ -812,6 +812,8 @@ mod tests {
             location: None,
             device_offices: vec![],
             registered_location: None,
+            status: "completed".into(),
+            cancel_reason: None,
         }
     }
 
@@ -1555,6 +1557,60 @@ mod tests {
             recorded_at: at(wall) - chrono::Duration::hours(9),
             ..rec(n, ty, wall)
         }
+    }
+
+    /// 取り消した点呼は載せない (乗務後の欄にも others にも。取り消した点呼だけの人は所属未確定にもしない)。
+    /// 中止 (アルコール検知) は載せる
+    #[test]
+    fn cancelled_tenko_is_left_out() {
+        let cancel = |r: TenkoRec, reason: &str| TenkoRec {
+            status: "cancelled".into(),
+            cancel_reason: Some(reason.into()),
+            ..r
+        };
+        // 佐藤: 12/18 出庫 (その日の外)・12/19 09:00 帰庫。12:50 の乗務前は取消 (帰庫の後でも乗務後に入れない)
+        let mut db = multi_day_db(
+            vec![run(
+                1,
+                501,
+                Some("2026-12-18T08:00:00Z"),
+                Some("2026-12-19T09:00:00Z"),
+            )],
+            vec![
+                cancel(
+                    jst(1, "pre_operation", "2026-12-19T12:50:00Z"),
+                    "運行管理者が通話に出なかったため乗務員が中止",
+                ),
+                cancel(
+                    jst(4, "pre_operation", "2026-12-19T15:08:00Z"),
+                    "点呼でれず",
+                ),
+            ],
+        );
+        let book = build(d(2026, 12, 19), &db, None);
+        let crew = &book.offices[0].vehicles[0].crews[0];
+        assert_eq!(crew.row.name, "佐藤");
+        assert_eq!(
+            (crew.row.pre.as_ref(), crew.row.post.as_ref()),
+            (None, None)
+        );
+        assert!(crew.row.others.is_empty());
+        assert!(book.unassigned.is_empty());
+
+        // 乗務後 (09:10) は載り、アルコール検知の中止 (15:00) は乗務前に載る
+        db.book.records.extend([
+            jst(1, "post_operation", "2026-12-19T09:10:00Z"),
+            cancel(
+                jst(1, "pre_operation", "2026-12-19T15:00:00Z"),
+                "アルコール検知",
+            ),
+        ]);
+        let book = build(d(2026, 12, 19), &db, None);
+        let row = &book.offices[0].vehicles[0].crews[0].row;
+        let t = |x: &Tenko| x.recorded_at;
+        assert_eq!(row.post.as_ref().map(t), Some(at("2026-12-19T00:10:00Z")));
+        assert_eq!(row.pre.as_ref().map(t), Some(at("2026-12-19T06:00:00Z")));
+        assert!(row.others.is_empty());
     }
 
     #[test]
