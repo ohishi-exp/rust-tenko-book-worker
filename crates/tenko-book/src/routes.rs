@@ -826,6 +826,8 @@ pub(crate) mod tests {
                     location: None,
                     device_offices: vec![],
                     registered_location: None,
+                    status: "completed".into(),
+                    cancel_reason: None,
                 }],
                 employees: vec![Employee {
                     id: Uuid::from_u128(1),

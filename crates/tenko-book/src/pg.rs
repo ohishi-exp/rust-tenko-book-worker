@@ -253,7 +253,8 @@ pub mod sql {
     /// 最後の 2 列は場所が空 (NULL か空白だけ) の記録だけ、その点呼のセッションの測定の端末 (measurements.device_id) が
     /// 今登録されている点呼の営業所 (tenko_office_devices) の id と名前 (営業所名・id の順。無ければ空の配列)。
     /// 記録は書き換えず、表示のときに場所を補う (`book::tenko`)。
-    /// その後の 1 列は後から登録した場所 (tenko_record_locations の最新の行の営業所名。最新の行の営業所が NULL・登録が無ければ NULL)
+    /// その後の 1 列は後から登録した場所 (tenko_record_locations の最新の行の営業所名。最新の行の営業所が NULL・登録が無ければ NULL)。
+    /// 最後の 2 列は記録の状態と取消の理由 (record_data の `cancel_reason`)。取り消した点呼を外すのは組み立て (`book::TenkoRec::is_cancelled`)
     pub const RECORDS: &str = "SELECT r.employee_id, r.tenko_type, r.recorded_at, r.tenko_method, \
          r.alcohol_result, r.alcohol_value, \
          COALESCE(NULLIF(btrim(r.responsible_manager_name), ''), \
@@ -261,7 +262,8 @@ pub mod sql {
          r.self_declaration::text, r.daily_inspection::text, r.instruction, \
          r.report_vehicle_road_status, r.report_driver_alternation, r.report_no_report, \
          r.temperature, r.systolic, r.diastolic, r.location, r.id, \
-         COALESCE(dev.ids, '{}'), COALESCE(dev.names, '{}'), reg.name \
+         COALESCE(dev.ids, '{}'), COALESCE(dev.names, '{}'), reg.name, \
+         r.status, r.record_data->>'cancel_reason' \
          FROM alc_api.tenko_records r \
          LEFT JOIN alc_api.tenko_sessions s ON s.id = r.session_id AND s.tenant_id = r.tenant_id \
          LEFT JOIN alc_api.employees e ON e.id = s.manager_judgment_by AND e.tenant_id = r.tenant_id \
@@ -574,6 +576,8 @@ async fn read_book(
                 diastolic: r.get(15),
                 location: r.get(16),
                 registered_location: r.get(20),
+                status: r.get(21),
+                cancel_reason: r.get(22),
                 device_offices: r
                     .get::<_, Vec<Uuid>>(18)
                     .into_iter()

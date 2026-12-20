@@ -29,6 +29,12 @@ const TYPE_PRE: &str = "pre_operation";
 const TYPE_POST: &str = "post_operation";
 const TYPE_NORMAL: &str = "normal";
 
+/// 点呼の記録の状態 (tenko_records.status) の取消
+const STATUS_CANCELLED: &str = "cancelled";
+/// 取消のうち中止 (乗務員の側の理由で止めた) として扱う理由。点呼簿に載せる
+/// (ippoan/alc-tenko-worker の records.rs の `ABORT_CANCEL_REASONS`・alc-app の `isTenkoAborted` と同じ)
+const ABORT_CANCEL_REASONS: [&str; 2] = ["アルコール検知", "日常点検異常"];
+
 /// 対応表の source として受け付ける値か
 pub fn is_source(s: &str) -> bool {
     s == SOURCE_ICHIBAN_DEPT || s == SOURCE_DTAKO_OFFICE
@@ -70,6 +76,22 @@ pub struct TenkoRec {
     /// 後から登録した場所 (migration 235 `tenko_record_locations` の最新の行の営業所名)。
     /// 登録が無い・最新の行の営業所が NULL (登録をやめた) なら `None`
     pub registered_location: Option<String>,
+    /// 記録の状態 (tenko_records.status: completed / cancelled / interrupted)
+    pub status: String,
+    /// 取消の理由 (tenko_records.record_data の `cancel_reason`。無ければ `None`)
+    pub cancel_reason: Option<String>,
+}
+
+impl TenkoRec {
+    /// 取り消した点呼か (状態が取消で、理由が中止の語でないもの)。点呼簿には載せない。
+    /// 中止 (アルコール検知・日常点検異常) は点呼をした結果なので載せる
+    pub fn is_cancelled(&self) -> bool {
+        self.status == STATUS_CANCELLED
+            && !self
+                .cancel_reason
+                .as_deref()
+                .is_some_and(|r| ABORT_CANCEL_REASONS.contains(&r))
+    }
 }
 
 /// デジタコの運行 1 件 (dtako_operations と、その営業所の dtako_offices)
@@ -733,10 +755,11 @@ impl<'a> ByEmployee<'a> {
     pub(crate) fn new(db: &'a DbBook, keep: impl Fn(&DtakoOp) -> bool) -> Self {
         let employees: HashMap<Uuid, &Employee> = db.employees.iter().map(|e| (e.id, e)).collect();
         let mut records: HashMap<Uuid, Vec<&TenkoRec>> = HashMap::new();
+        // 取り消した点呼は無かったものとする (行にも、乗務員を立てる材料にもしない)
         for r in db
             .records
             .iter()
-            .filter(|r| employees.contains_key(&r.employee_id))
+            .filter(|r| employees.contains_key(&r.employee_id) && !r.is_cancelled())
         {
             records.entry(r.employee_id).or_default().push(r);
         }
@@ -925,6 +948,8 @@ mod tests {
             location: None,
             device_offices: vec![],
             registered_location: None,
+            status: "completed".into(),
+            cancel_reason: None,
         }
     }
 
@@ -1087,6 +1112,21 @@ mod tests {
                 .collect(),
             truncated: false,
         }
+    }
+
+    #[test]
+    fn cancelled_means_cancelled_but_not_aborted() {
+        let with = |status: &str, reason: Option<&str>| TenkoRec {
+            status: status.into(),
+            cancel_reason: reason.map(Into::into),
+            ..rec(1, "pre_operation", "2026-12-06T21:00:00Z", None)
+        };
+        assert!(with("cancelled", Some("点呼でれず")).is_cancelled());
+        assert!(with("cancelled", None).is_cancelled());
+        assert!(!with("cancelled", Some("アルコール検知")).is_cancelled());
+        assert!(!with("cancelled", Some("日常点検異常")).is_cancelled());
+        assert!(!with("completed", None).is_cancelled());
+        assert!(!with("interrupted", Some("点呼でれず")).is_cancelled());
     }
 
     #[test]
