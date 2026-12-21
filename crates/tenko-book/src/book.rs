@@ -131,6 +131,8 @@ pub struct Employee {
     pub active: bool,
     /// 顔認証の顔が登録されている (`face_approval_status` が none 以外。承認待ち・却下も登録済みに数える)
     pub face_registered: bool,
+    /// 一番星の部門名 (`employees.department`。例「大阪」。無ければ `None`)
+    pub department: Option<String>,
 }
 
 /// 点呼の営業所 (tenko_offices)。`company_name` は事業者 (tenko_companies) の名前 → 営業所の company_name
@@ -926,6 +928,7 @@ mod tests {
             driver_cd: cd.map(Into::into),
             active,
             face_registered: true,
+            department: None,
         }
     }
 

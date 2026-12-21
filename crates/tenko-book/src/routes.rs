@@ -838,6 +838,7 @@ pub(crate) mod tests {
                     driver_cd: Some("101".into()),
                     active: true,
                     face_registered: false,
+                    department: None,
                 }],
                 offices: vec![Office {
                     id: OFFICE.parse().unwrap(),

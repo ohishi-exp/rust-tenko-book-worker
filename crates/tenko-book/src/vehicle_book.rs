@@ -788,6 +788,7 @@ mod tests {
             driver_cd: cd.map(Into::into),
             active: true,
             face_registered: true,
+            department: None,
         }
     }
 
