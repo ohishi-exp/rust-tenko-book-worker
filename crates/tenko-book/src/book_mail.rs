@@ -20,7 +20,7 @@
 //!
 //! 値はすべて [`esc`] でエスケープしてから HTML に入れる。
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
 use serde_json::Value;
@@ -350,25 +350,43 @@ fn office_heading(o: &OfficeVehicles) -> String {
     }
 }
 
+/// 本人の部門 (一番星の部門名) が、載っている営業所と違うか。部門名の頭 (空白・括弧の前。「本社(サムコ)」→「本社」) が
+/// 営業所の見出しに含まれなければ違う。部門が分からない人は違うとは言えないので `false`
+fn other_office(department: Option<&str>, heading: &str) -> bool {
+    department
+        .and_then(|d| {
+            d.split(['(', '（', ' ', '\u{3000}'])
+                .find(|s| !s.is_empty())
+        })
+        .is_some_and(|head| !heading.contains(head))
+}
+
 /// メールに載る乗務員のうち、顔認証の顔が未登録の人 (営業所の見出し, 氏名)。1 人は最初に出た営業所に 1 回だけ。
+/// 他の営業所の人 ([`other_office`]。応援で乗っただけ) は出さない。
 /// 乗務員を手書きで直した行は、元の社員が乗ったとは限らないので数えない。削除された社員も出さない
 fn face_unregistered(book: &VehicleBook, employees: &[Employee]) -> Vec<(String, Vec<String>)> {
-    let mut rest: HashSet<Uuid> = employees
+    let mut rest: HashMap<Uuid, Option<&str>> = employees
         .iter()
         .filter(|e| e.active && !e.face_registered)
-        .map(|e| e.id)
+        .map(|e| (e.id, e.department.as_deref()))
         .collect();
     let mut out = vec![];
     for o in &book.offices {
+        let heading = office_heading(o);
         let names: Vec<String> = o
             .vehicles
             .iter()
             .flat_map(|v| &v.crews)
-            .filter(|c| c.entries.crew.is_none() && rest.remove(&c.row.employee_id))
+            .filter(|c| {
+                let id = &c.row.employee_id;
+                c.entries.crew.is_none()
+                    && rest.get(id).is_some_and(|d| !other_office(*d, &heading))
+                    && rest.remove(id).is_some()
+            })
             .map(|c| c.row.name.clone())
             .collect();
         if !names.is_empty() {
-            out.push((office_heading(o), names));
+            out.push((heading, names));
         }
     }
     out
@@ -918,6 +936,7 @@ mod tests {
             driver_cd: None,
             active,
             face_registered,
+            department: None,
         };
         let who = |n: u128, name: &str| {
             crew(Row {
@@ -958,6 +977,52 @@ mod tests {
         // 全員登録済みなら見出しごと出さない
         let (_, html) = compose(&book(offices, vec![]), &[emp(1, true, true)]);
         assert!(!html.contains("顔認証が未登録"));
+    }
+
+    #[test]
+    fn face_unregistered_skips_people_of_other_offices() {
+        let osaka = "甲社 大阪営業所";
+        for (dept, heading, want) in [
+            (Some("大阪"), osaka, false),
+            (Some("諸富"), osaka, true),
+            (Some("本社(支部)"), "甲社 本社営業所", false),
+            (Some("本社　乙社"), "乙社 本社営業所", false),
+            // 部門が分からない人は出す側に残す
+            (Some("　"), osaka, false),
+            (None, osaka, false),
+        ] {
+            assert_eq!(other_office(dept, heading), want, "{dept:?} {heading}");
+        }
+        // 先に他の営業所の車に乗っていても、自分の営業所の側に出る
+        let office_named = |name: &str, crews| OfficeVehicles {
+            office_name: name.into(),
+            ..office(Some("甲社"), vec![vehicle("車", crews)])
+        };
+        let who = |n: u128, name: &str| {
+            crew(Row {
+                employee_id: Uuid::from_u128(n),
+                ..row(name)
+            })
+        };
+        let emp = |n: u128, department: &str| Employee {
+            id: Uuid::from_u128(n),
+            name: String::new(),
+            driver_cd: None,
+            active: true,
+            face_registered: false,
+            department: Some(department.into()),
+        };
+        let b = book(
+            vec![
+                office_named("北九州営業所", vec![who(1, "大阪の人"), who(2, "諸富の人")]),
+                office_named("大阪営業所", vec![who(1, "大阪の人")]),
+            ],
+            vec![],
+        );
+        assert_eq!(
+            face_unregistered(&b, &[emp(1, "大阪"), emp(2, "諸富")]),
+            [(osaka.to_owned(), vec!["大阪の人".to_owned()])]
+        );
     }
 
     #[test]

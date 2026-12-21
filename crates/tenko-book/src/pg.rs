@@ -395,7 +395,7 @@ pub mod sql {
 
     /// テナントの社員 (削除されたものも。driver_cd の突き合わせでは削除されていない方を先に使う)
     pub const EMPLOYEES: &str = "SELECT id, name, driver_cd, deleted_at IS NULL, \
-         face_approval_status <> 'none' \
+         face_approval_status <> 'none', department \
          FROM alc_api.employees WHERE tenant_id = $1 ORDER BY (deleted_at IS NULL) DESC, id";
 
     /// 営業所と会社名 (migration 214 の意味: 事業者の名前 → 営業所の company_name (空白だけは無いもの扱い) →
@@ -609,6 +609,7 @@ async fn read_book(
                 driver_cd: r.get(2),
                 active: r.get(3),
                 face_registered: r.get(4),
+                department: r.get(5),
             })
             .collect(),
         offices: offices(&office_rows),
