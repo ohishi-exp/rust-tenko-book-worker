@@ -266,7 +266,10 @@ async fn get_mail_preview(
         Err(_) => return internal(&state, "mail-preview: db"),
     };
     let ichiban = load_ichiban(&state, date, "mail-preview: ichiban unavailable").await;
-    let (subject, html) = book_mail::compose(&vehicle_book::build(date, &db, ichiban.as_ref()));
+    let (subject, html) = book_mail::compose(
+        &vehicle_book::build(date, &db, ichiban.as_ref()),
+        &db.book.employees,
+    );
     Json(json!({ "subject": subject, "html": html })).into_response()
 }
 
@@ -834,6 +837,7 @@ pub(crate) mod tests {
                     name: "佐藤".into(),
                     driver_cd: Some("101".into()),
                     active: true,
+                    face_registered: false,
                 }],
                 offices: vec![Office {
                     id: OFFICE.parse().unwrap(),
@@ -2798,6 +2802,7 @@ pub(crate) mod tests {
             );
             let html = body["html"].as_str().unwrap();
             assert!(html.contains(">甲社 本社</h2>"));
+            assert!(html.contains("<b>顔認証が未登録の乗務員 (1 名):</b><br>甲社 本社: 佐藤</p>"));
             assert!(html.contains(">佐藤</td>"));
             assert!(html.contains("?date=2026-12-07"));
             assert_eq!(h.calls(), [format!("vehicle_book {TENANT} 2026-12-07")]);

@@ -98,7 +98,8 @@ pub async fn send_book(
     to: Vec<String>,
 ) -> Option<Sent> {
     let db = store.vehicle_book(tenant_id, date).await.ok()?;
-    let (subject, html) = book_mail::compose(&vehicle_book::build(date, &db, ichiban));
+    let (subject, html) =
+        book_mail::compose(&vehicle_book::build(date, &db, ichiban), &db.book.employees);
     let mut out = Sent::default();
     for addr in to {
         let mail = Mail {
@@ -281,6 +282,7 @@ pub(crate) mod tests {
         assert!(m.html.contains("?date=2026-12-07"));
         assert!(m.html.contains(">甲社 本社</h2>"));
         assert!(m.html.contains(">佐藤</td>"));
+        assert!(m.html.contains("甲社 本社: 佐藤</p>"));
         assert_eq!(
             r.logs,
             [
