@@ -16,14 +16,19 @@
 //! 乗務前・乗務後が空の欄は、乗務員がいる行だけ背景色と「—」で目立たせる (乗務員の無い車両だけの行は色なしの「—」)。
 //! 借りた点呼 (`pre_link`・`post_link`) は時刻の横に「(借)」(手書きの欄には付けない)。
 //!
+//! 表の前に、載っている乗務員のうち顔認証の顔が未登録の人を営業所ごとに出す ([`face_unregistered`]。居なければ出さない)。
+//!
 //! 値はすべて [`esc`] でエスケープしてから HTML に入れる。
+
+use std::collections::HashSet;
 
 use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
 use serde_json::Value;
+use uuid::Uuid;
 
-use crate::book::{Row, Tenko, Trip, TripKind};
+use crate::book::{Employee, Row, Tenko, Trip, TripKind};
 use crate::entry::{EntryValue, RowEntries};
-use crate::vehicle_book::VehicleBook;
+use crate::vehicle_book::{OfficeVehicles, VehicleBook};
 
 /// 件名の接頭辞
 pub const SUBJECT_PREFIX: &str = "【点呼簿】";
@@ -337,8 +342,40 @@ fn table(out: &mut String, rows: &[MailRow]) {
     out.push_str("</tbody></table>");
 }
 
-/// 件名と本文 (HTML)
-pub fn compose(book: &VehicleBook) -> (String, String) {
+/// 営業所の見出し (「会社名 営業所名」)
+fn office_heading(o: &OfficeVehicles) -> String {
+    match &o.company_name {
+        Some(c) => format!("{c} {}", o.office_name),
+        None => o.office_name.clone(),
+    }
+}
+
+/// メールに載る乗務員のうち、顔認証の顔が未登録の人 (営業所の見出し, 氏名)。1 人は最初に出た営業所に 1 回だけ。
+/// 乗務員を手書きで直した行は、元の社員が乗ったとは限らないので数えない。削除された社員も出さない
+fn face_unregistered(book: &VehicleBook, employees: &[Employee]) -> Vec<(String, Vec<String>)> {
+    let mut rest: HashSet<Uuid> = employees
+        .iter()
+        .filter(|e| e.active && !e.face_registered)
+        .map(|e| e.id)
+        .collect();
+    let mut out = vec![];
+    for o in &book.offices {
+        let names: Vec<String> = o
+            .vehicles
+            .iter()
+            .flat_map(|v| &v.crews)
+            .filter(|c| c.entries.crew.is_none() && rest.remove(&c.row.employee_id))
+            .map(|c| c.row.name.clone())
+            .collect();
+        if !names.is_empty() {
+            out.push((office_heading(o), names));
+        }
+    }
+    out
+}
+
+/// 件名と本文 (HTML)。`employees` は顔認証の登録の有無を見るための社員の一覧
+pub fn compose(book: &VehicleBook, employees: &[Employee]) -> (String, String) {
     let date = book.date;
     let label = date_label(date);
     let subject = format!("{SUBJECT_PREFIX}{label} の点呼簿");
@@ -353,18 +390,26 @@ pub fn compose(book: &VehicleBook) -> (String, String) {
     if !book.ichiban.ok {
         out.push_str("<p>一番星を読めなかったため、運行状況は手書きの分だけです。</p>");
     }
+    let faceless = face_unregistered(book, employees);
+    if !faceless.is_empty() {
+        out.push_str(&format!(
+            "<p><b>顔認証が未登録の乗務員 ({} 名):</b><br>{}</p>",
+            faceless.iter().map(|(_, names)| names.len()).sum::<usize>(),
+            lines(
+                faceless
+                    .iter()
+                    .map(|(office, names)| format!("{office}: {}", names.join("、")))
+            )
+        ));
+    }
     // 所属未確定 (`book.unassigned`) はメールに載せない (画面だけ)
     if book.offices.is_empty() {
         out.push_str("<p>この日の点呼簿に載る車両はありません。</p>");
     }
     for o in &book.offices {
-        let heading = match &o.company_name {
-            Some(c) => format!("{c} {}", o.office_name),
-            None => o.office_name.clone(),
-        };
         out.push_str(&format!(
             "<h2 style=\"font-size:16px\">{}</h2>",
-            esc(&heading)
+            esc(&office_heading(o))
         ));
         if let Some(n) = &o.notice {
             out.push_str(&format!(
@@ -419,7 +464,6 @@ mod tests {
         AddedRow, CrewRow, CrewSource, LinkInfo, OfficeVehicles, VehicleReason, VehicleRow,
     };
     use serde_json::json;
-    use uuid::Uuid;
 
     const DATE: &str = "2026-12-08";
 
@@ -658,7 +702,7 @@ mod tests {
         ];
         let mut o = office(Some("甲<社>"), vec![vehicle("車 12-34", vec![crew(r)])]);
         o.notice = Some(entry(json!({ "text": "凍結注意\n速度を落とす" })));
-        let (subject, html) = compose(&book(vec![o], vec![]));
+        let (subject, html) = compose(&book(vec![o], vec![]), &[]);
         assert_eq!(subject, "【点呼簿】2026 年 12 月 8 日 ( 火 ) の点呼簿");
         assert!(html.contains("<a href=\"https://tenko-book.ippoan.org/?date=2026-12-08\">"));
         assert!(html.contains(">甲&lt;社&gt; 第一営業所</h2>"));
@@ -765,10 +809,10 @@ mod tests {
                 },
             ],
         };
-        let (_, html) = compose(&book(
-            vec![office(None, vec![vehicle("車1", vec![c])])],
-            vec![],
-        ));
+        let (_, html) = compose(
+            &book(vec![office(None, vec![vehicle("車1", vec![c])])], vec![]),
+            &[],
+        );
         assert!(html.contains(">第一営業所</h2>"));
         assert_eq!(
             cells(&html),
@@ -812,7 +856,7 @@ mod tests {
                 ..RowEntries::default()
             },
         }];
-        let (_, html) = compose(&book(vec![o], vec![]));
+        let (_, html) = compose(&book(vec![o], vec![]), &[]);
         let c = cells(&html);
         assert_eq!(c.len(), 13 * 3);
         assert_eq!(&c[..3], ["空車", "", ""]);
@@ -844,7 +888,7 @@ mod tests {
         // 所属未確定しか無い日は「載る車両はありません」で、表も氏名も出さない
         let mut b = book(vec![], unassigned.clone());
         b.ichiban.ok = false;
-        let (_, html) = compose(&b);
+        let (_, html) = compose(&b, &[]);
         assert!(html.contains("一番星を読めなかったため"));
         assert!(html.contains("<p>この日の点呼簿に載る車両はありません。</p>"));
         assert!(!html.contains("所属未確定"));
@@ -852,10 +896,13 @@ mod tests {
         assert!(!html.contains("未確定 太郎"));
         assert!(!html.contains("理由"));
         // 営業所があれば営業所の表だけ (所属未確定の行は足さない)
-        let (_, html) = compose(&book(
-            vec![office(None, vec![vehicle("車1", vec![crew(row("鈴木"))])])],
-            unassigned,
-        ));
+        let (_, html) = compose(
+            &book(
+                vec![office(None, vec![vehicle("車1", vec![crew(row("鈴木"))])])],
+                unassigned,
+            ),
+            &[],
+        );
         assert!(!html.contains("載る車両はありません"));
         assert!(!html.contains("所属未確定"));
         assert!(!html.contains("未確定 花子"));
@@ -864,8 +911,58 @@ mod tests {
     }
 
     #[test]
+    fn face_unregistered_crews_are_listed_once_per_person() {
+        let emp = |n: u128, active: bool, face_registered: bool| Employee {
+            id: Uuid::from_u128(n),
+            name: String::new(),
+            driver_cd: None,
+            active,
+            face_registered,
+        };
+        let who = |n: u128, name: &str| {
+            crew(Row {
+                employee_id: Uuid::from_u128(n),
+                ..row(name)
+            })
+        };
+        // 手書きで乗務員を直した行は数えない
+        let mut fixed = who(5, "直す前");
+        fixed.entries.crew = Some(entry(json!({ "name": "代走" })));
+        let offices = vec![
+            office(
+                Some("甲社"),
+                vec![
+                    vehicle("車1", vec![who(1, "未登録<一>"), who(2, "登録済み")]),
+                    vehicle("車2", vec![who(1, "未登録<一>"), who(3, "未登録二")]),
+                    vehicle("車3", vec![who(4, "退職者"), fixed]),
+                ],
+            ),
+            office(None, vec![vehicle("車4", vec![who(1, "未登録<一>")])]),
+            office(Some("乙社"), vec![vehicle("車5", vec![who(6, "未登録三")])]),
+        ];
+        let employees = [
+            emp(1, true, false),
+            emp(2, true, true),
+            emp(3, true, false),
+            emp(4, false, false),
+            emp(5, true, false),
+            emp(6, true, false),
+            // その日の点呼簿に居ない人は出さない
+            emp(7, true, false),
+        ];
+        let (_, html) = compose(&book(offices.clone(), vec![]), &employees);
+        assert!(html.contains(
+            "<p><b>顔認証が未登録の乗務員 (3 名):</b><br>\
+             甲社 第一営業所: 未登録&lt;一&gt;、未登録二<br>乙社 第一営業所: 未登録三</p>"
+        ));
+        // 全員登録済みなら見出しごと出さない
+        let (_, html) = compose(&book(offices, vec![]), &[emp(1, true, true)]);
+        assert!(!html.contains("顔認証が未登録"));
+    }
+
+    #[test]
     fn empty_book_says_so() {
-        let (_, html) = compose(&book(vec![], vec![]));
+        let (_, html) = compose(&book(vec![], vec![]), &[]);
         assert!(html.contains("<p>この日の点呼簿に載る車両はありません。</p>"));
         assert!(html.ends_with("</body></html>"));
     }

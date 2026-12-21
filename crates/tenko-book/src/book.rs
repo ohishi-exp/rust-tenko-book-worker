@@ -129,6 +129,8 @@ pub struct Employee {
     pub name: String,
     pub driver_cd: Option<String>,
     pub active: bool,
+    /// 顔認証の顔が登録されている (`face_approval_status` が none 以外。承認待ち・却下も登録済みに数える)
+    pub face_registered: bool,
 }
 
 /// 点呼の営業所 (tenko_offices)。`company_name` は事業者 (tenko_companies) の名前 → 営業所の company_name
@@ -923,6 +925,7 @@ mod tests {
             name: name.into(),
             driver_cd: cd.map(Into::into),
             active,
+            face_registered: true,
         }
     }
 
